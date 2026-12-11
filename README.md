@@ -23,7 +23,7 @@ conda activate hazard2csep
 pip install --no-deps -e .
 ```
 
-Dependencies are pinned to the tested versions (`openquake.engine` 3.19, `pycsep` 0.7, python < 3.13).
+Dependencies are pinned to the tested versions (`openquake.engine` 3.19, `pycsep` 0.8.2+, python < 3.13).
 Installing `openquake.engine` with pip alone does not pin its own dependencies; use conda-forge, or
 GEM's requirement files for your python version and platform (see the oq-engine repository).
 

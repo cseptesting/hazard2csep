@@ -5,7 +5,7 @@ channels:
 dependencies:
     - python = 3.11
     - numpy
-    - pycsep >=0.7,<0.8
+    - pycsep >=0.8.2,<0.9
     - openquake.engine =3.19
     - pandas
     - geopandas >=0.14
