@@ -94,63 +94,61 @@ def fill_holes(
     return coords
 
 
-def make_region(sources, dh=0.1, fault_buffer=0, fill=False, shapefile: str = False):
-    """
-    Creates a CSEP region from a Source Model. A Lat/Lon uniform grid is
-     created from the boundaries of the SM. Active cells are determined if
-     a source touches the cell.
-     The final region is conformed from the Union of all sub-models.
+def make_region(
+    sources,
+    dh=0.1,
+    fault_buffer=0,
+    fill=False,
+    shapefile: str = False,
+    max_depth=np.inf,
+    point_cell=0,
+):
+    """Creates a CSEP region with the cells that receive rate from a source model.
 
-    :param sources: list of sources
-    :param dh: cell size
-    :return:
+    The cells are found from the same geometries used to project the rates (see
+    ``forecast_lib.return_rates``), so sources below ``max_depth`` add no cells.
+
+    Args:
+        sources (list): OpenQuake sources.
+        dh (float): Cell size (degrees).
+        fault_buffer (float, str): Buffer (degrees) around simple faults, or shapefile with
+            fault buffer polygons.
+        fill (bool): Fill holes in the region.
+        shapefile (str): If given, writes the region cells to this shapefile.
+        max_depth (float): Depth cut-off (km).
+        point_cell (float): Side (degrees) of the cell point sources are spread over.
+
+    Returns:
+        tuple: Cell origins and the ``CartesianGrid2D``.
     """
+    from hazard2csep import forecast_lib as fl
+
     log.info("Computing region")
-    # Get sources by type
-    point_srcs = [src for src in sources if isinstance(src, PointSource)]
-    mpoint_srcs = [src for src in sources if isinstance(src, MultiPointSource)]
-    area_srcs = [src for src in sources if isinstance(src, AreaSource)]
     sf_srcs = [src for src in sources if isinstance(src, SimpleFaultSource)]
-    cf_srcs = [src for src in sources if isinstance(src, ComplexFaultSource)]
-
     if isinstance(fault_buffer, str):
         sf_srcs = parse_fault_source_buffer(sf_srcs, buffer_shp=fault_buffer)
+    funcs = (
+        (sf_srcs, fl.get_rate_simple_fault),
+        ([s for s in sources if isinstance(s, ComplexFaultSource)], fl.get_rate_complex_fault),
+        ([s for s in sources if isinstance(s, AreaSource)], fl.get_rate_area_source),
+        ([s for s in sources if isinstance(s, PointSource)], fl.get_rate_point_source),
+        ([s for s in sources if isinstance(s, MultiPointSource)], fl.get_rate_mpoint_source),
+    )
+    geoms = []
+    for srcs, func in funcs:
+        if srcs:
+            geoms.extend(func(srcs, max_depth=max_depth, buffer=fault_buffer)[0])
+    points = np.array([(g.x, g.y) for g in geoms if isinstance(g, shapely.geometry.Point)])
+    if point_cell and points.size:
+        geoms = [g for g in geoms if not isinstance(g, shapely.geometry.Point)] + [
+            shapely.geometry.box(*(p - point_cell / 2), *(p + point_cell / 2)) for p in points
+        ]
+        points = np.zeros((0, 2))
+    polygons = [g for g in geoms if not isinstance(g, shapely.geometry.Point)]
+    if not geoms:
+        raise ValueError("No source geometries above max_depth to build a region from")
 
-    # Set initial bounds
-    bounds = np.array([180, 90, -180, -90])
-
-    # Get a point array from PointSources and MultiPointSources
-    pointsrc_coords = np.zeros((0, 2))
-    if point_srcs:
-        pointsrc_coords = np.array(
-            [(src.location.longitude, src.location.latitude) for src in point_srcs]
-        )
-    if mpoint_srcs:
-        pointsrc_coords = np.vstack(
-            (
-                pointsrc_coords,
-                *[src.mesh.array.T[:, :2] for src in mpoint_srcs],
-            )
-        )
-
-    # Gets the bounds (min lon, min lat, max lon, max lat) from points
-    if pointsrc_coords.size > 0:
-        bounds = np.array(
-            [
-                *np.min([bounds[:2], pointsrc_coords.min(axis=0)], axis=0),
-                *np.max([bounds[2:], pointsrc_coords.max(axis=0)], axis=0),
-            ]
-        )
-
-    # Gets the bounds (min lon, min lat, max lon, max lat) from polygons
-    for src in [*area_srcs, *sf_srcs, *cf_srcs]:
-        bounds = np.array(
-            [
-                *np.min([bounds[:2], src.polygon.get_bbox()[:2]], axis=0),
-                *np.max([bounds[2:], src.polygon.get_bbox()[2:]], axis=0),
-            ]
-        )
-
+    bounds = np.array(gpd.GeoSeries(geoms).total_bounds)
     log.info("Geographic bounds [lon_min, lat_min, lon_max, lat_max]:")
     log.info(f"\t> {bounds}")
 
@@ -158,51 +156,25 @@ def make_region(sources, dh=0.1, fault_buffer=0, fill=False, shapefile: str = Fa
     x = cleaner_range(np.round(bounds[0], 1) - dh, np.round(bounds[2], 1) + dh, h=dh)
     y = cleaner_range(np.round(bounds[1], 1) - dh, np.round(bounds[3], 1) + dh, h=dh)
     grid = np.vstack([i.ravel() for i in np.meshgrid(x, y)]).T
-    initial_cells = [
-        shapely.geometry.Polygon(
-            [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh), (i[0], i[1] + dh)]
-        )
-        for i in grid
-    ]
-    initial_region = gpd.GeoSeries(initial_cells)
-
-    # Initialize array of active CSEP cells
+    initial_region = gpd.GeoSeries([shapely.geometry.box(*i, *(i + dh)) for i in grid])
     tag_cells = np.zeros(len(grid), dtype=bool)
 
-    # Check which cells are touched by Polygon-type Sources
-    polygons = [
-        shapely.geometry.Polygon([(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)])
-        for src in [*area_srcs, *cf_srcs]
-    ]
-
-    # Simple faults: buffer polygons from shapefile, or numeric buffer around them
-    if isinstance(fault_buffer, str):
-        polygons.extend([src.buffer_polygon for src in sf_srcs])
-    else:
-        for src in sf_srcs:
-            poly = shapely.geometry.Polygon(zip(src.polygon.lons, src.polygon.lats))
-            polygons.append(poly.buffer(fault_buffer) if fault_buffer else poly)
-
-    if len(polygons) > 0:
+    # Cells sharing area (or length, for vertical faults) with the source geometries
+    if polygons:
         log.info(f"Intersecting region polygons with CSEP region")
-
     for poly in polygons:
-        tag_cells = np.logical_or(tag_cells, initial_region.intersects(poly).to_numpy())
+        hit = initial_region.intersects(poly) & ~initial_region.touches(poly)
+        tag_cells |= hit.to_numpy()
 
-    # Check which cells contain Point-type Sources (left/lower edges inclusive, as pyCSEP)
-    if pointsrc_coords.size > 0:
+    # Cells containing point sources (left/lower edges inclusive, as pyCSEP)
+    if points.size > 0:
         log.info(f"Intersecting region points with CSEP region")
-        ix = np.floor((pointsrc_coords[:, 0] - x[0]) / dh + 1e-6).astype(int)
-        iy = np.floor((pointsrc_coords[:, 1] - y[0]) / dh + 1e-6).astype(int)
+        ix = np.floor((points[:, 0] - x[0]) / dh + 1e-6).astype(int)
+        iy = np.floor((points[:, 1] - y[0]) / dh + 1e-6).astype(int)
         tag_cells[iy * len(x) + ix] = True
 
     # Crops CSEP grid to those cells that were touched by sources
-    if tag_cells.any():
-        final_region = initial_region[tag_cells]
-    else:
-        final_region = initial_region
-
-    coords = np.array([i.exterior.coords[0] for i in final_region.geometry])
+    coords = grid[tag_cells] if tag_cells.any() else grid
 
     # Fill holes in the region
     if fill:

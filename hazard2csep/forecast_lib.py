@@ -1,4 +1,5 @@
 import csep.models
+import pyproj
 import shapely
 from csep.core.regions import CartesianGrid2D
 from csep.core.forecasts import GriddedForecast
@@ -131,18 +132,23 @@ def get_rate_complex_fault(sources, max_depth=200, *args, **kwargs):
 
 
 def depth_fraction(src, max_depth):
-    """Fraction of a source's seismogenic layer above ``max_depth``.
+    """Fraction of a point-type source's rate with hypocentres above ``max_depth``.
 
-    Rates are assumed uniform between the upper and lower seismogenic depths.
+    OpenQuake places the hypocentres of point, multi-point and area source ruptures at the
+    depths of their ``hypocenter_distribution``, so the fraction is the probability mass at
+    or above ``max_depth``. Without a hypocentral distribution, rates are taken as uniform
+    between the upper and lower seismogenic depths.
 
     Args:
-        src: OpenQuake source with ``upper_seismogenic_depth`` and
-            ``lower_seismogenic_depth``.
+        src: OpenQuake point-type source.
         max_depth (float): Depth cut-off (km).
 
     Returns:
         float: Fraction in [0, 1].
     """
+    hdd = getattr(src, "hypocenter_distribution", None)
+    if hdd is not None:
+        return float(sum(p for p, d in hdd.data if d <= max_depth))
     top, bot = src.upper_seismogenic_depth, src.lower_seismogenic_depth
     if top >= max_depth:
         return 0.0
@@ -197,7 +203,7 @@ def get_rate_mpoint_source(sources, max_depth=200, *args, **kwargs):
     return points, rates, bin_width
 
 
-def intersect_geom2grid(geometries, csep_grid):
+def intersect_geom2grid(geometries, csep_grid, equal_area=True):
     """Maps geometries to grid cells, with the share of each geometry in each cell.
 
     Polygons are shared by area, lines by length (e.g., vertical faults) and points go
@@ -206,6 +212,8 @@ def intersect_geom2grid(geometries, csep_grid):
     Args:
         geometries (list): shapely Polygons, LineStrings or Points.
         csep_grid (geopandas.GeoDataFrame): Grid cells.
+        equal_area (bool): Measure areas and lengths in a Lambert azimuthal equal-area
+            projection centred on each geometry, instead of in degrees.
 
     Returns:
         list: ``[indices, fractions]`` per geometry.
@@ -232,10 +240,18 @@ def intersect_geom2grid(geometries, csep_grid):
                 out.append([np.array(int(i)), 1])
         elif isinstance(geom, (Polygon, LineString)) or hasattr(geom, "geoms"):
             idxs = np.flatnonzero(csep_grid.intersects(geom))
-            size = geom.area if geom.area > 0 else geom.length
-            meas = [csep_grid.geometry.iloc[i].intersection(geom) for i in idxs]
-            meas = [g.area if geom.area > 0 else g.length for g in meas]
-            out.append([idxs, np.array(meas)[:, None] / size])
+            parts = [geom] + [csep_grid.geometry.iloc[i].intersection(geom) for i in idxs]
+            if equal_area:
+                c = geom.centroid
+                tr = pyproj.Transformer.from_crs(
+                    "EPSG:4326",
+                    f"+proj=laea +lat_0={c.y} +lon_0={c.x} +units=km",
+                    always_xy=True,
+                )
+                xy = lambda a: np.column_stack(tr.transform(a[:, 0], a[:, 1]))  # noqa: E731
+                parts = [shapely.transform(shapely.segmentize(g, 0.01), xy) for g in parts]
+            meas = np.array([g.area if geom.area > 0 else g.length for g in parts])
+            out.append([idxs, meas[1:, None] / meas[0]])
         else:
             raise TypeError(f"Invalid geometry type {type(geom)}")
     return out
@@ -282,7 +298,7 @@ def points2grid(points, size, origins, dh):
     return out
 
 
-def project_mfd(rates, magnitudes, bin_width=None, method="overlap", right_continuous=True):
+def project_mfd(rates, magnitudes, bin_width=None, method="center", right_continuous=True):
     """Rebins rates from source bin centers onto target bins given by their left edges.
 
     Args:
@@ -290,9 +306,10 @@ def project_mfd(rates, magnitudes, bin_width=None, method="overlap", right_conti
             ``get_annual_occurrence_rates``.
         magnitudes (array-like): Uniformly spaced left edges of the target bins.
         bin_width (float): Width of the source bins. If None, inferred from the centers.
-        method (str): ``"overlap"`` shares each source bin among the target bins it
-            overlaps, assuming a uniform rate within the bin. ``"center"`` assigns it to
-            the target bin containing its center.
+        method (str): ``"center"`` assigns each source bin to the target bin containing
+            its center, which is the magnitude OpenQuake gives to its ruptures.
+            ``"overlap"`` shares it among the target bins it overlaps, assuming a uniform
+            rate within the bin.
         right_continuous (bool): If True, the rate above the last target bin is added to
             it, as pyCSEP bins catalogs with an open last magnitude bin.
 
@@ -394,7 +411,13 @@ def return_rates(
         )
 
     if region is None:
-        _, region = region_lib.make_region(sources, fill=False, dh=dh, fault_buffer=buffer)
+        _, region = region_lib.make_region(
+            sources,
+            dh=dh,
+            fault_buffer=buffer,
+            max_depth=max_depth,
+            point_cell=point_cell,
+        )
     csep_grid = gpd.GeoDataFrame(
         geometry=[
             Polygon([i.points[0], i.points[3], i.points[2], i.points[1]])
@@ -420,7 +443,7 @@ def return_rates(
         for (idx, frac), rate, bw in zip(maps, rates, bws):
             if np.size(idx) == 0:
                 continue
-            mfd = project_mfd(rate, mags, bw, method="overlap")
+            mfd = project_mfd(rate, mags, bw, method="center")
             data[idx] += np.squeeze(frac * mfd)
             total += np.sum(frac) * mfd.sum()
         diag[cls.__name__] = total
