@@ -30,9 +30,9 @@ def cleaner_range(start, end, h):
     """
     # convert to integers to prevent accumulating floating point errors
     const = 100000
-    start = np.floor(const * start)
-    end = np.floor(const * end)
-    d = const * h
+    start = np.round(const * start)
+    end = np.round(const * end)
+    d = np.round(const * h)
     return np.arange(start, end + d / 2, d) / const
 
 
@@ -88,7 +88,7 @@ def parse_source_model(fname):
                 except ValueError:
                     for edge_type in ["faultTopEdge", "intermediateEdge", "faultBottomEdge"]:
                         edge = geom.find(f"{xmlns}{edge_type}")
-                        if edge:
+                        if edge is not None:
                             ls = edge.find(f"{xmlns_gml}LineString")
                             pos = ls.find(f"{xmlns_gml}posList")
                             array = np.fromstring(pos.text, sep=" ").reshape(-1, 3)
@@ -100,7 +100,7 @@ def parse_source_model(fname):
             xmlns = src_model.tag.split("}")[0][1:]
             src_model["xmlns"] = xmlns
             src_model["xmlns:gml"] = xmlns_gml
-            output = nrml.get_source_model_04(src_model[0], fname, converter=parser)
+            output = nrml.get_source_model_04(src_model[0], file_, converter=parser)
             src_models.append(output)
 
     return src_models
@@ -161,14 +161,3 @@ def parse_logictree_files(filename):
         branches[ltbranch.attrib["branchID"]] = files
 
     return os.path.dirname(filename), branches
-    # return os.path.dirname(filename), {i['branchID']: i[0].text.split(' ') for i in lts}
-
-
-#
-# shp = '../eshm_test/eshm20/input_shapefiles/eshm20_input_h_simple_individual_buffer/eshm20_individual_buffer.shp'
-# sm = parse_source_model('../eshm_test/eshm20/oq_computational/oq_configuration_eshm20_v12e_region_main/'
-#                         'source_models/fsm_v09/fs_ver09e_model_aGR_SRL_ML_fMthr.xml')
-#
-# srcs = parse_srcs(sm)[:2]
-#
-# a = parse_fault_source_buffer(srcs, shp)
