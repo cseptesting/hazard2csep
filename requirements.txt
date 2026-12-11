@@ -1,8 +1,9 @@
 numpy
-pycsep
-openquake.engine
+pycsep>=0.7,<0.8
+openquake.engine==3.19.*
 pandas
-geopandas
+geopandas>=0.14
 matplotlib
 cartopy
-shapely
+shapely>=2.0
+pyproj
