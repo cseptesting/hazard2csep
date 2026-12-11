@@ -79,7 +79,7 @@ def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
             if not poly.is_valid or poly.area < 1e-8:
                 poly = LineString(src.fault_trace.coo[:, :2])
             polygons.append(poly)
-        bin_width.append(src.mfd.bin_width)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     if isinstance(buffer, (int, float)) and buffer != 0:
         polygons = [i.buffer(buffer) for i in polygons]
 
@@ -127,7 +127,7 @@ def get_rate_complex_fault(sources, max_depth=200, *args, **kwargs):
         polygons.append(
             shapely.geometry.Polygon([(i, j) for i, j in zip(*surf.get_surface_boundaries())])
         )
-        bin_width.append(src.mfd.bin_width)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return polygons, rates, bin_width
 
 
@@ -168,7 +168,7 @@ def get_rate_area_source(sources, max_depth=200, *args, **kwargs):
         poly = Polygon([(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)])
         rates.append([(i, j * factor) for (i, j) in src.get_annual_occurrence_rates()])
         polygons.append(poly)
-        bin_width.append(src.mfd.bin_width)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return polygons, rates, bin_width
 
 
@@ -183,7 +183,7 @@ def get_rate_point_source(sources, max_depth=200, *args, **kwargs):
             continue
         points.append(Point(src.location.longitude, src.location.latitude))
         rates.append([(i, j * factor) for (i, j) in src.get_annual_occurrence_rates()])
-        bin_width.append(src.mfd.bin_width)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return points, rates, bin_width
 
 
@@ -199,8 +199,80 @@ def get_rate_mpoint_source(sources, max_depth=200, *args, **kwargs):
                 continue
             points.append(Point(pt.location.longitude, pt.location.latitude))
             rates.append([(i, j * factor) for (i, j) in pt.get_annual_occurrence_rates()])
-            bin_width.append(pt.mfd.bin_width)
+            bin_width.append(getattr(pt.mfd, "bin_width", None))
     return points, rates, bin_width
+
+
+def get_rate_ruptures(sources, max_depth=200, *args, **kwargs):
+    """Rates of any parametric source, from the hypocentres of its ruptures.
+
+    Used for the source types without a dedicated projection (e.g., characteristic, kite or
+    multi-fault sources). Each rupture is a point at its hypocentre, with its magnitude and
+    annual rate.
+
+    Args:
+        sources (list): OpenQuake sources.
+        max_depth (float): Depth cut-off (km) for the hypocentres.
+
+    Returns:
+        tuple: Points, ``[(mag, rate)]`` per point, and bin widths (None).
+    """
+    points = []
+    rates = []
+    for src in sources:
+        for rup in src.iter_ruptures():
+            rate = getattr(rup, "occurrence_rate", np.nan)
+            if not np.isfinite(rate):
+                raise NotImplementedError(
+                    f"Source {src.source_id} ({src.__class__.__name__}) has ruptures without"
+                    f" an occurrence rate and cannot be projected"
+                )
+            hc = rup.hypocenter
+            if hc.depth > max_depth:
+                continue
+            points.append(Point(hc.longitude, hc.latitude))
+            rates.append([(rup.mag, rate)])
+    return points, rates, [None] * len(points)
+
+
+SOURCE_FUNCS = {
+    SimpleFaultSource: get_rate_simple_fault,
+    ComplexFaultSource: get_rate_complex_fault,
+    AreaSource: get_rate_area_source,
+    PointSource: get_rate_point_source,
+    MultiPointSource: get_rate_mpoint_source,
+}
+
+
+def group_sources(sources):
+    """Groups sources by type, each with the function that gets their rates.
+
+    Types without a dedicated function are projected from their ruptures. Non-parametric
+    sources (rupture probabilities instead of rates) raise an error.
+
+    Args:
+        sources (list): OpenQuake sources.
+
+    Returns:
+        list: ``(type name, sources, function)`` tuples.
+    """
+    groups = [
+        (k.__name__, [s for s in sources if isinstance(s, k)], f)
+        for k, f in SOURCE_FUNCS.items()
+    ]
+    other = {}
+    for s in sources:
+        if not isinstance(s, tuple(SOURCE_FUNCS)):
+            other.setdefault(s.__class__.__name__, []).append(s)
+    for name, srcs in other.items():
+        if "NonParametric" in name or not hasattr(srcs[0], "iter_ruptures"):
+            raise NotImplementedError(
+                f"{len(srcs)} sources of type {name} cannot be projected"
+                f" (e.g., {getattr(srcs[0], 'source_id', srcs[0])})"
+            )
+        log.warning(f"{len(srcs)} {name} sources are projected from their rupture hypocentres")
+        groups.append((name, srcs, get_rate_ruptures))
+    return [g for g in groups if g[1]]
 
 
 def intersect_geom2grid(geometries, csep_grid, equal_area=True):
@@ -392,22 +464,10 @@ def return_rates(
     """
     mags = sm_lib.cleaner_range(min_mag, max_mag, dm).round(6)
 
-    funcs = {
-        SimpleFaultSource: get_rate_simple_fault,
-        ComplexFaultSource: get_rate_complex_fault,
-        AreaSource: get_rate_area_source,
-        PointSource: get_rate_point_source,
-        MultiPointSource: get_rate_mpoint_source,
-    }
-    groups = {k: [s for s in sources if isinstance(s, k)] for k in funcs}
-    other = [s for s in sources if not isinstance(s, tuple(funcs))]
-    if other:
-        types = sorted({s.__class__.__name__ for s in other})
-        log.warning(f"{len(other)} sources of unsupported types {types} are not projected")
-
+    groups = group_sources(sources)
     if isinstance(buffer, str):
-        groups[SimpleFaultSource] = sm_lib.parse_fault_source_buffer(
-            groups[SimpleFaultSource], buffer_shp=buffer
+        sm_lib.parse_fault_source_buffer(
+            [s for s in sources if isinstance(s, SimpleFaultSource)], buffer_shp=buffer
         )
 
     if region is None:
@@ -428,13 +488,10 @@ def return_rates(
     diag = {}
 
     log.info(f"Processing {len(sources)} sources")
-    for cls, func in funcs.items():
-        grp = groups[cls]
-        if not grp:
-            continue
+    for name, grp, func in groups:
         geoms, rates, bws = func(grp, max_depth=max_depth, buffer=buffer)
-        log.info(f"Intersecting {len(geoms)} {cls.__name__} with CSEP grid")
-        if point_cell and cls in (PointSource, MultiPointSource):
+        log.info(f"Intersecting {len(geoms)} {name} with CSEP grid")
+        if point_cell and func in (get_rate_point_source, get_rate_mpoint_source):
             maps = points2grid(geoms, point_cell, region.origins(), region.dh)
         else:
             maps = intersect_geom2grid(geoms, csep_grid)
@@ -446,8 +503,8 @@ def return_rates(
             mfd = project_mfd(rate, mags, bw, method="center")
             data[idx] += np.squeeze(frac * mfd)
             total += np.sum(frac) * mfd.sum()
-        diag[cls.__name__] = total
-        log.debug(f"{cls.__name__} rate in forecast: {total:.6g}")
+        diag[name] = total
+        log.debug(f"{name} rate in forecast: {total:.6g}")
 
     forecast = GriddedForecast(data=data, region=region, magnitudes=mags)
     log.info(f"Forecast total rate: {data.sum():.6g}")

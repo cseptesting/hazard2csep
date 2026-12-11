@@ -168,20 +168,36 @@ def test_fill_holes_sorted():
     np.testing.assert_allclose(out, grid, atol=1e-9)
 
 
-# unsupported sources
-def test_unsupported_sources_warn():
-    msgs = []
-    handler = logging.Handler()
-    handler.emit = lambda rec: msgs.append(rec.getMessage())
-    log = logging.getLogger("hazard2csepLogger")
-    log.addHandler(handler)
-    try:
-        src = _srcs("point_src/test_src.xml")[0]
-        reg = CartesianGrid2D.from_origins(np.array([[27.7, 36.4]]), dh=0.1)
-        forecast_lib.return_rates([src, object()], region=reg, min_mag=5.0, max_mag=6.0, dm=0.1)
-    finally:
-        log.removeHandler(handler)
-    assert any("unsupported" in m for m in msgs)
+# other source types
+def test_characteristic_source_from_ruptures():
+    srcs = _srcs("characteristic_src/test_src.xml")
+    assert type(srcs[0]).__name__ == "CharacteristicFaultSource"
+    fc = forecast_lib.return_rates(srcs, min_mag=6.0, max_mag=7.0, dm=0.1)
+    rups = list(srcs[0].iter_ruptures())
+    np.testing.assert_allclose(fc.data.sum(), sum(r.occurrence_rate for r in rups))
+    np.testing.assert_allclose(fc.data.sum(axis=0)[4:7], [1e-3, 6e-4, 3e-4])
+    top = min(r.hypocenter.depth for r in rups)
+    fc = forecast_lib.return_rates(
+        srcs, region=fc.region, min_mag=6.0, max_mag=7.0, dm=0.1, max_depth=top - 0.1
+    )
+    assert fc.data.sum() == 0
+
+
+def test_unprojectable_sources_raise():
+    class NonParametricSeismicSource:
+        source_id = "np"
+
+        def iter_ruptures(self):
+            return iter([])
+
+    src = _srcs("point_src/test_src.xml")[0]
+    reg = CartesianGrid2D.from_origins(np.array([[27.7, 36.4]]), dh=0.1)
+    for other in (object(), NonParametricSeismicSource()):
+        try:
+            forecast_lib.return_rates([src, other], region=reg, min_mag=5.0, max_mag=6.0)
+        except NotImplementedError:
+            continue
+        raise AssertionError("expected NotImplementedError")
 
 
 def test_equal_area_shares():

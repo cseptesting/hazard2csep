@@ -127,17 +127,9 @@ def make_region(
     sf_srcs = [src for src in sources if isinstance(src, SimpleFaultSource)]
     if isinstance(fault_buffer, str):
         sf_srcs = parse_fault_source_buffer(sf_srcs, buffer_shp=fault_buffer)
-    funcs = (
-        (sf_srcs, fl.get_rate_simple_fault),
-        ([s for s in sources if isinstance(s, ComplexFaultSource)], fl.get_rate_complex_fault),
-        ([s for s in sources if isinstance(s, AreaSource)], fl.get_rate_area_source),
-        ([s for s in sources if isinstance(s, PointSource)], fl.get_rate_point_source),
-        ([s for s in sources if isinstance(s, MultiPointSource)], fl.get_rate_mpoint_source),
-    )
     geoms = []
-    for srcs, func in funcs:
-        if srcs:
-            geoms.extend(func(srcs, max_depth=max_depth, buffer=fault_buffer)[0])
+    for _, srcs, func in fl.group_sources(sources):
+        geoms.extend(func(srcs, max_depth=max_depth, buffer=fault_buffer)[0])
     points = np.array([(g.x, g.y) for g in geoms if isinstance(g, shapely.geometry.Point)])
     if point_cell and points.size:
         geoms = [g for g in geoms if not isinstance(g, shapely.geometry.Point)] + [
