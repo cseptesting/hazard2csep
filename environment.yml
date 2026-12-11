@@ -4,7 +4,7 @@ channels:
     - defaults
 dependencies:
     - python = 3.11
-    - numpy
+    - numpy <2.4
     - pycsep >=0.8.2,<0.9
     - openquake.engine =3.19
     - pandas
