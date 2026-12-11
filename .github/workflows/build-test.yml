@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -l {0}
+
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          generate-run-shell: true
+          environment-file: environment.yml
+
+      - name: Install hazard2csep
+        run: |
+          pip install --no-deps -e .
+          pip install pytest
+          python -c "import hazard2csep; print('Version: ', hazard2csep.__version__)"
+
+      - name: Test with pytest
+        run: |
+          pytest --durations=10
