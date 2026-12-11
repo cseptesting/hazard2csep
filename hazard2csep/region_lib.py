@@ -89,7 +89,7 @@ def fill_holes(
         hole_region = initial_region[tag_from_holes]
         hole_coords = np.array([i.exterior.coords[0] for i in hole_region.geometry])
         coords = np.unique(np.vstack((coords, hole_coords)), axis=0)
-        coords = coords[np.argsort(coords[:, 1])]
+        coords = coords[np.lexsort((coords[:, 0], coords[:, 1]))]
 
     return coords
 
@@ -129,7 +129,7 @@ def make_region(sources, dh=0.1, fault_buffer=0, fill=False, shapefile: str = Fa
         pointsrc_coords = np.vstack(
             (
                 pointsrc_coords,
-                *[src.mesh.array.T for src in sources if isinstance(src, MultiPointSource)],
+                *[src.mesh.array.T[:, :2] for src in mpoint_srcs],
             )
         )
 
@@ -167,7 +167,7 @@ def make_region(sources, dh=0.1, fault_buffer=0, fill=False, shapefile: str = Fa
     initial_region = gpd.GeoSeries(initial_cells)
 
     # Initialize array of active CSEP cells
-    tag_cells = np.zeros(len(grid))
+    tag_cells = np.zeros(len(grid), dtype=bool)
 
     # Check which cells are touched by Polygon-type Sources
     polygons = [
@@ -175,44 +175,26 @@ def make_region(sources, dh=0.1, fault_buffer=0, fill=False, shapefile: str = Fa
         for src in [*area_srcs, *cf_srcs]
     ]
 
-    # Add polygons buffers if buffer shapefile is given.
+    # Simple faults: buffer polygons from shapefile, or numeric buffer around them
     if isinstance(fault_buffer, str):
         polygons.extend([src.buffer_polygon for src in sf_srcs])
     else:
-        polygons.extend(
-            [
-                shapely.geometry.Polygon(
-                    [(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)]
-                )
-                for src in sf_srcs
-            ]
-        )
+        for src in sf_srcs:
+            poly = shapely.geometry.Polygon(zip(src.polygon.lons, src.polygon.lats))
+            polygons.append(poly.buffer(fault_buffer) if fault_buffer else poly)
 
     if len(polygons) > 0:
         log.info(f"Intersecting region polygons with CSEP region")
 
     for poly in polygons:
-        if isinstance(fault_buffer, (int, float)):
-            tag_cells = np.logical_or(
-                tag_cells, initial_region.intersects(poly.buffer(fault_buffer))
-            )
-        else:
-            tag_cells = np.logical_or(tag_cells, initial_region.intersects(poly))
+        tag_cells = np.logical_or(tag_cells, initial_region.intersects(poly).to_numpy())
 
-    # Check which cells are touched by Point-type Sources
+    # Check which cells contain Point-type Sources (left/lower edges inclusive, as pyCSEP)
     if pointsrc_coords.size > 0:
         log.info(f"Intersecting region points with CSEP region")
-        df = pd.DataFrame({"lon": pointsrc_coords[:, 0], "lat": pointsrc_coords[:, 1]})
-        df["coords"] = list(zip(df["lon"], df["lat"]))
-        df["coords"] = df["coords"].apply(shapely.geometry.Point)
-        points = gpd.GeoDataFrame(df, geometry="coords")
-        cells = gpd.GeoDataFrame(geometry=initial_region)
-        points_in_reg = gpd.tools.sjoin(points, cells, predicate="within", how="left")
-        idxs = np.unique(points_in_reg.index_right.to_numpy())
-
-        tag_from_points = np.zeros(len(grid))
-        tag_from_points[idxs] = 1
-        tag_cells = np.logical_or(tag_cells, tag_from_points)
+        ix = np.floor((pointsrc_coords[:, 0] - x[0]) / dh + 1e-6).astype(int)
+        iy = np.floor((pointsrc_coords[:, 1] - y[0]) / dh + 1e-6).astype(int)
+        tag_cells[iy * len(x) + ix] = True
 
     # Crops CSEP grid to those cells that were touched by sources
     if tag_cells.any():
