@@ -9,6 +9,7 @@ from hazard2csep import region_lib
 from hazard2csep import sm_lib
 from hazard2csep import forecast_lib
 from hazard2csep.cmd import main
+from test_forecasts import _rate_above
 
 _SRC_FOLDERS = [
     os.path.join(i)
@@ -34,12 +35,15 @@ _REGIONS = [
 ]
 
 
-def test_regions():
+def test_regions(tmp_path):
 
     for sm_dir in _SRC_FOLDERS:
         sm_file = os.path.join(sm_dir, "test_src.xml")
-        dest = os.path.join(sm_dir, "region.txt")
-        main.region(sm_file, plot=True, dest=dest)
+        dest = os.path.join(tmp_path, f"{sm_dir}_region.txt")
+        main.region(sm_file, dest=dest)
+        np.testing.assert_allclose(
+            np.loadtxt(dest), np.loadtxt(os.path.join(sm_dir, "region.txt")), atol=1e-3
+        )
 
 
 def test_projection_rates():
@@ -57,9 +61,7 @@ def test_projection_rates():
             forecast = forecast_lib.return_rates([src], min_mag=min_mag, max_mag=max_mag, dm=dm)
             mag_rates = src.get_annual_occurrence_rates()
 
-            src_mags = np.array([i[0] for i in mag_rates])
-            src_rates = np.array([i[1] for i in mag_rates])
-            used_rates = src_rates[src_mags >= min_mag]
+            used_rates = np.array(_rate_above(src, min_mag))
 
             # 1) Discrete conservation
             np.testing.assert_allclose(forecast.magnitudes, magnitudes)
@@ -85,18 +87,16 @@ def test_projection_rates():
                 )
 
 
-def test_model_projection():
+def test_model_projection(tmp_path):
 
     for sm_dir in _SRC_FOLDERS:
-
-        main.project(
-            os.path.join(sm_dir, "test_src.xml"),
-            min_mag=4.7,
-            max_mag=8.1,
-            dm=0.2,
-            plot=True,
-            dest=os.path.join(sm_dir, "forecast.csv"),
+        dest = os.path.join(tmp_path, sm_dir, "forecast.csv")
+        fc = main.project(
+            os.path.join(sm_dir, "test_src.xml"), min_mag=4.7, max_mag=8.1, dm=0.2, dest=dest
         )
+        back = forecast_lib.read_forecast(dest)
+        np.testing.assert_allclose(back.data, fc.data, rtol=1e-12)
+        np.testing.assert_allclose(back.region.origins(), fc.region.origins(), atol=1e-9)
 
 
 if __name__ == "__main__":

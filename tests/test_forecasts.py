@@ -271,11 +271,7 @@ def test_return_rates_per_source_matches_total_rate():
 
             forecast = forecast_lib.return_rates([src], min_mag=min_mag, max_mag=max_mag, dm=dm)
 
-            mag_rates = src.get_annual_occurrence_rates()
-            src_mags = np.array([m for (m, _) in mag_rates])
-            src_rates = np.array([r for (_, r) in mag_rates])
-
-            used_rates = src_rates[src_mags >= min_mag]
+            used_rates = np.array(_rate_above(src, min_mag))
 
             print("      expected magnitudes:", expected_mags)
             print("      forecast magnitudes:", forecast.magnitudes)
@@ -351,13 +347,19 @@ def _load_first_src_of_type(folder, cls):
     raise RuntimeError(f"No {cls.__name__} found in {sm_file}")
 
 
+def _rate_above(src, min_mag):
+    """Source rate above min_mag, with rates uniform within each MFD bin."""
+    subs = list(src) if isinstance(src, MultiPointSource) else [src]
+    total = 0.0
+    for sub in subs:
+        w = sub.mfd.bin_width
+        for c, v in sub.get_annual_occurrence_rates():
+            total += v * np.clip((c + w / 2 - min_mag) / w, 0, 1)
+    return total
+
+
 def _compute_expected_truncated_rate(src, min_mag):
-    """Sum of src rates for mags >= min_mag."""
-    mag_rates = src.get_annual_occurrence_rates()
-    mags = np.array([m for (m, _) in mag_rates])
-    vals = np.array([v for (_, v) in mag_rates])
-    used = vals[mags >= min_mag]
-    return used.sum()
+    return _rate_above(src, min_mag)
 
 
 def test_return_rates_area_source_from_xml():
@@ -465,7 +467,9 @@ def test_multipoint_rate_conservation_above_min_mag():
         centers = np.array([m for m, _ in rate])
         values = np.array([v for _, v in rate])
 
-        total_true_above_min += values[centers >= min_mag].sum()
+        total_true_above_min += (
+            values * np.clip((centers + bw / 2 - min_mag) / bw, 0, 1)
+        ).sum()
 
         reb = forecast_lib.project_mfd(rate, mags, bin_width=bw)
         total_rebinned += reb.sum()
@@ -509,12 +513,7 @@ def test_projection_rates_multi_source():
         forecast_all = forecast_lib.return_rates(srcs, min_mag=min_mag, max_mag=max_mag, dm=dm)
 
         # Sum of src_mfd rates above min_mag vs forecast_total
-        src_total = 0.0
-        for src in srcs:
-            mag_rates = src.get_annual_occurrence_rates()
-            src_mags = np.array([m for m, _ in mag_rates])
-            src_rates = np.array([r for _, r in mag_rates])
-            src_total += src_rates[src_mags >= min_mag].sum()
+        src_total = sum(_rate_above(src, min_mag) for src in srcs)
 
         np.testing.assert_allclose(src_total, forecast_all.data.sum(), atol=1e-3, rtol=5e-3)
 
@@ -532,7 +531,7 @@ def test_projection_rates_multi_source():
             return_diag=True,
         )
 
-        group_rebinned_total = sum(g["rebinned_total_rate"] for g in diagnostics["groups"])
+        group_rebinned_total = sum(diagnostics.values())
 
         np.testing.assert_allclose(group_rebinned_total, forecast.data.sum())
 
@@ -574,8 +573,15 @@ def test_projection_rates_mag_window_consistency():
 
         # And that data are identical in the overlapping window
         np.testing.assert_allclose(
-            fore_full.data[:, mask],
-            fore_sub.data,
+            fore_full.data[:, mask][:, :-1],
+            fore_sub.data[:, :-1],
+            rtol=1e-6,
+            atol=1e-9,
+        )
+        # the last bin is open, so it holds the full rate above it
+        np.testing.assert_allclose(
+            fore_full.data[:, fore_full.magnitudes >= max2 - 1e-6].sum(axis=1),
+            fore_sub.data[:, -1],
             rtol=1e-6,
             atol=1e-9,
         )
@@ -583,7 +589,7 @@ def test_projection_rates_mag_window_consistency():
 
 from openquake.hazardlib.source import PointSource
 from openquake.hazardlib.mfd import TruncatedGRMFD
-from openquake.hazardlib.geo.point import Point
+from openquake.hazardlib.geo.point import Point as OQPoint
 
 
 def make_toy_point_source():
@@ -604,7 +610,7 @@ def make_toy_point_source():
         rupture_aspect_ratio=1.0,
         upper_seismogenic_depth=0.0,
         lower_seismogenic_depth=15.0,
-        location=Point(13.0, 43.0),
+        location=OQPoint(13.0, 43.0),
         nodal_plane_distribution=None,
         hypocenter_distribution=None,
     )
