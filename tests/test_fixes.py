@@ -14,11 +14,7 @@ def _srcs(path):
 
 
 def _rate(src, min_mag):
-    w = src.mfd.bin_width
-    return sum(
-        v * np.clip((c + w / 2 - min_mag) / w, 0, 1)
-        for c, v in src.get_annual_occurrence_rates()
-    )
+    return sum(v for c, v in src.get_annual_occurrence_rates() if c >= min_mag - 1e-9)
 
 
 def _grid(n=2):
@@ -51,17 +47,22 @@ def test_area_source_at_depth_cut_is_excluded():
     assert polys == [] and rates == []
 
 
-def test_multipoint_depth_cut():
+def test_hypocentral_depth_cut():
     src = _srcs("multipoint_src/test_src.xml")[0]
     pt = next(iter(src))
-    top, bot = pt.upper_seismogenic_depth, pt.lower_seismogenic_depth
+    ((_, hypo),) = pt.hypocenter_distribution.data
     _, full, _ = forecast_lib.get_rate_mpoint_source([src], max_depth=200)
-    _, half, _ = forecast_lib.get_rate_mpoint_source([src], max_depth=(top + bot) / 2)
-    _, none, _ = forecast_lib.get_rate_mpoint_source([src], max_depth=top)
-    np.testing.assert_allclose(
-        sum(v for r in half for _, v in r), 0.5 * sum(v for r in full for _, v in r)
-    )
-    assert none == []
+    _, at, _ = forecast_lib.get_rate_mpoint_source([src], max_depth=hypo)
+    _, above, _ = forecast_lib.get_rate_mpoint_source([src], max_depth=hypo - 0.1)
+    assert at == full and above == []
+
+    class Src:
+        upper_seismogenic_depth, lower_seismogenic_depth = 0.0, 30.0
+
+        class hypocenter_distribution:
+            data = [(0.25, 5.0), (0.5, 10.0), (0.25, 20.0)]
+
+    assert forecast_lib.depth_fraction(Src, 15.0) == 0.75
 
 
 # vertical faults
@@ -118,7 +119,9 @@ def test_project_mfd_open_last_bin():
 
 def test_project_mfd_uses_bin_width():
     # one source bin of width 0.2 centred at 5.0 spans [4.9, 5.1)
-    out = forecast_lib.project_mfd([(5.0, 1.0)], np.array([4.9, 5.0, 5.1]), 0.2)
+    out = forecast_lib.project_mfd(
+        [(5.0, 1.0)], np.array([4.9, 5.0, 5.1]), 0.2, method="overlap"
+    )
     np.testing.assert_allclose(out, [0.5, 0.5, 0.0])
 
 
@@ -179,3 +182,34 @@ def test_unsupported_sources_warn():
     finally:
         log.removeHandler(handler)
     assert any("unsupported" in m for m in msgs)
+
+
+def test_equal_area_shares():
+    cells = [Polygon([(0, y), (1, y), (1, y + 1), (0, y + 1)]) for y in (44, 45)]
+    big = Polygon([(0, 44), (1, 44), (1, 46), (0, 46)])
+    frac = forecast_lib.intersect_geom2grid([big], gpd.GeoDataFrame(geometry=cells))[0][1]
+    c = np.cos(np.radians([44.5, 45.5]))
+    np.testing.assert_allclose(frac.ravel(), c / c.sum(), rtol=1e-3)
+    np.testing.assert_allclose(frac.sum(), 1.0)
+
+
+def test_center_rule_matches_oq_magnitudes():
+    # OQ ruptures sit at the bin centres: 4.8 goes to [4.7, 4.9), 5.0 to [4.9, 5.1)
+    out = forecast_lib.project_mfd([(4.8, 1.0), (5.0, 2.0)], np.array([4.7, 4.9]), 0.2)
+    np.testing.assert_allclose(out, [1.0, 2.0])
+    out = forecast_lib.project_mfd([(4.8, 1.0), (5.0, 2.0)], np.array([5.0, 5.2]), 0.2)
+    np.testing.assert_allclose(out, [2.0, 0.0])
+
+
+def test_region_matches_projection():
+    srcs = _srcs("simplefault_areasource_src/test_src.xml")
+    fc = forecast_lib.return_rates(srcs, min_mag=4.5, max_mag=8.5, dm=0.1)
+    np.testing.assert_allclose(fc.data.sum(), sum(_rate(s, 4.5) for s in srcs), rtol=1e-6)
+    assert (fc.data.sum(axis=1) > 0).all()
+
+
+def test_region_skips_sources_below_depth():
+    srcs = _srcs("multipoint_src/test_src.xml") + _srcs("area_src/test_src.xml")
+    coords, _ = region_lib.make_region(srcs, max_depth=6.0)
+    coords_all, _ = region_lib.make_region(srcs)
+    assert 0 < len(coords) < len(coords_all)

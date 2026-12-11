@@ -348,14 +348,11 @@ def _load_first_src_of_type(folder, cls):
 
 
 def _rate_above(src, min_mag):
-    """Source rate above min_mag, with rates uniform within each MFD bin."""
+    """Source rate of the MFD bins centred at or above min_mag (OpenQuake rupture mags)."""
     subs = list(src) if isinstance(src, MultiPointSource) else [src]
-    total = 0.0
-    for sub in subs:
-        w = sub.mfd.bin_width
-        for c, v in sub.get_annual_occurrence_rates():
-            total += v * np.clip((c + w / 2 - min_mag) / w, 0, 1)
-    return total
+    return sum(
+        v for sub in subs for c, v in sub.get_annual_occurrence_rates() if c >= min_mag - 1e-9
+    )
 
 
 def _compute_expected_truncated_rate(src, min_mag):
@@ -467,9 +464,7 @@ def test_multipoint_rate_conservation_above_min_mag():
         centers = np.array([m for m, _ in rate])
         values = np.array([v for _, v in rate])
 
-        total_true_above_min += (
-            values * np.clip((centers + bw / 2 - min_mag) / bw, 0, 1)
-        ).sum()
+        total_true_above_min += values[centers >= min_mag - 1e-9].sum()
 
         reb = forecast_lib.project_mfd(rate, mags, bin_width=bw)
         total_rebinned += reb.sum()
