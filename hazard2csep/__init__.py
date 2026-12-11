@@ -1,20 +1,14 @@
 import os
+import sys
 
-from hazard2csep import region_lib
-from hazard2csep import forecast_lib
-from hazard2csep import sm_lib
-from hazard2csep import logger
+# Point proj to the environment's data dir, before any geo library is imported
+_proj = os.path.join(os.environ.get("CONDA_PREFIX", sys.prefix), "share", "proj")
+if "PROJ_LIB" not in os.environ and os.path.isdir(_proj):
+    os.environ["PROJ_LIB"] = _proj
 
-# Handle proj installation issue to point bin libraries
-try:
-    venv = os.environ["CONDA_PREFIX"]
-    proj_path = os.path.join(venv, "share")
-
-except KeyError:  # using python-venv
-    venv = os.environ["VIRTUAL_ENV"]
-    proj_path = os.path.join(venv, "share")
-
-os.environ["PROJ_LIB"] = f"{proj_path}/proj"
-
+from hazard2csep import region_lib  # noqa: E402
+from hazard2csep import forecast_lib  # noqa: E402
+from hazard2csep import sm_lib  # noqa: E402
+from hazard2csep import logger  # noqa: E402
 
 __version__ = "0.1.1"

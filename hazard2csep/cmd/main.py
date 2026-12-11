@@ -14,8 +14,9 @@ from hazard2csep import forecast_lib
 log = logging.getLogger("hazard2csepLogger")
 
 
-def region(files, dest=False, plot=False, fill=False, fault_buffer=0, shapefile=False, **_):
-    print(fill)
+def region(
+    files, dest=False, plot=False, fill=False, fault_buffer=0, shapefile=False, dh=0.1, **_
+):
     log.info(f"CSEP: OpenQuake reader v{__version__} | Region parsing")
     if isinstance(files, list):
         log.info("Joining regions from models:")
@@ -27,7 +28,7 @@ def region(files, dest=False, plot=False, fill=False, fault_buffer=0, shapefile=
     src_model = sm_lib.parse_source_model(files)
     srcs = sm_lib.parse_srcs(src_model)
     grid, csep_reg = region_lib.make_region(
-        srcs, fault_buffer=fault_buffer, fill=fill, shapefile=shapefile
+        srcs, dh=dh, fault_buffer=fault_buffer, fill=fill, shapefile=shapefile
     )
     if not dest:
         dest = "region.txt"
@@ -35,7 +36,7 @@ def region(files, dest=False, plot=False, fill=False, fault_buffer=0, shapefile=
     log.info(f"Saved region to: {dest}")
 
     if plot:
-        dest = dest.split(".")[0] + ".png"
+        dest = os.path.splitext(dest)[0] + ".png"
         region_lib.plot_region(grid, dest)
         log.info(f"Saved figure to: {dest}")
 
@@ -53,7 +54,7 @@ def intersect(files, dest=False, plot=False, shapefile=False, **_):
     numpy.savetxt(dest, grid, fmt="%.2f")
     log.info(f"Saved region to: {dest}")
     if plot:
-        dest = dest.split(".")[0] + ".png"
+        dest = os.path.splitext(dest)[0] + ".png"
         region_lib.plot_region(grid, dest)
         log.info(f"Saved figure to: {dest}")
 
@@ -109,11 +110,11 @@ def project(
     if destpath:
         os.makedirs(destpath, exist_ok=True)
 
-    forecast_lib.write_forecast(forecast, dest)
+    forecast_lib.write_forecast(forecast, dest, depths=(0, max_depth))
 
     if plot:
         log.info(f"Plotting forecast")
-        dest = dest[::-1].split(".", maxsplit=1)[1][::-1] + ".png"
+        dest = os.path.splitext(dest)[0] + ".png"
         forecast.plot(
             plot_args={"region_border": False, "borders": True, "basemap": "ESRI_terrain"}
         )
@@ -121,6 +122,13 @@ def project(
 
     log.info("Finalized")
     return forecast
+
+
+def num_or_path(val):
+    try:
+        return float(val)
+    except ValueError:
+        return val
 
 
 def hazard2csep():
@@ -141,7 +149,16 @@ def hazard2csep():
     p.add_argument("--dm", type=float, default=0.2)
     p.add_argument("--dh", type=float, default=0.1)
     p.add_argument("--max-depth", type=float, default=100)
-    p.add_argument("--buffer", type=float, default=0)
+    p.add_argument(
+        "--buffer", type=num_or_path, default=0, help="Fault buffer (deg) or shapefile"
+    )
+    p.add_argument(
+        "--point-cell",
+        dest="point_cell",
+        type=float,
+        default=0,
+        help="Spread point sources over a cell of this size (deg)",
+    )
     p.add_argument("-d", "--dest", default="forecast.csv")
     p.add_argument("--plot", action="store_true", default=False)
 
@@ -150,12 +167,22 @@ def hazard2csep():
     r.add_argument("files", nargs="+")
     r.add_argument("-d", "--dest", default="region.txt")
     r.add_argument("-f", "--fill", action="store_true", default=False)
-    r.add_argument("--plot", action="store_true", default=True)
+    r.add_argument("--dh", type=float, default=0.1)
+    r.add_argument(
+        "--buffer",
+        dest="fault_buffer",
+        type=num_or_path,
+        default=0,
+        help="Fault buffer (deg) or shapefile",
+    )
+    r.add_argument("--shapefile", default=False, help="Write region cells to shapefile")
+    r.add_argument("--plot", action="store_true", default=False)
 
     # intersect subcommand (example)
     i = sub.add_parser("intersect", help="Intersect operations")
     i.add_argument("files", nargs="+")
-    i.add_argument("--dest")
+    i.add_argument("-d", "--dest", default="region.txt")
+    i.add_argument("--shapefile", default=False, help="Write region cells to shapefile")
     i.add_argument("--plot", action="store_true", default=False)
 
     args = parser.parse_args()
