@@ -148,15 +148,17 @@ def make_region(
     x = cleaner_range(np.round(bounds[0], 1) - dh, np.round(bounds[2], 1) + dh, h=dh)
     y = cleaner_range(np.round(bounds[1], 1) - dh, np.round(bounds[3], 1) + dh, h=dh)
     grid = np.vstack([i.ravel() for i in np.meshgrid(x, y)]).T
-    initial_region = gpd.GeoSeries([shapely.geometry.box(*i, *(i + dh)) for i in grid])
+    initial_region = gpd.GeoSeries(shapely.box(*grid.T, *(grid + dh).T))
     tag_cells = np.zeros(len(grid), dtype=bool)
 
     # Cells sharing area (or length, for vertical faults) with the source geometries
     if polygons:
         log.info(f"Intersecting region polygons with CSEP region")
-    for poly in polygons:
-        hit = initial_region.intersects(poly) & ~initial_region.touches(poly)
-        tag_cells |= hit.to_numpy()
+    if polygons:
+        polys = np.array(polygons, dtype=object)
+        gi, ci = initial_region.sindex.query(polys, predicate="intersects")
+        ok = ~shapely.touches(initial_region.to_numpy()[ci], polys[gi])
+        tag_cells[ci[ok]] = True
 
     # Cells containing point sources (left/lower edges inclusive, as pyCSEP)
     if points.size > 0:

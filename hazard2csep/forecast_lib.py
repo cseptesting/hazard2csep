@@ -1,5 +1,6 @@
 import csep.models
 import pyproj
+import scipy.sparse
 import shapely
 from csep.core.regions import CartesianGrid2D
 from csep.core.forecasts import GriddedForecast
@@ -86,24 +87,14 @@ def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
     return polygons, rates, bin_width
 
 
-def get_rate_complex_fault(sources, max_depth=200, *args, **kwargs):
+def get_rate_complex_fault(sources, max_depth=200, mesh_spacing=5.0, *args, **kwargs):
 
     polygons = []
     rates = []
     bin_width = []
     for src in sources:
-
-        # Select automating spacing according to fault edges resolution
-        # rupt_spacing = np.hstack([
-        #     np.sum(np.diff(i.coo[:, :2],axis=0)**2, axis=1)**0.5 * 110.
-        #     for i in src.edges]).min()
-        rupt_spacing = 2.0
-
-        surf_0 = ComplexFaultSurface.from_fault_data(
-            src.edges,
-            # minimum resolution of ~ dh/2
-            max(rupt_spacing, 2),
-        )
+        # mesh spacing (km) of about half a 0.1 deg cell
+        surf_0 = ComplexFaultSurface.from_fault_data(src.edges, mesh_spacing)
 
         depths = np.array([i[0] for i in surf_0.mesh.depths])
 
@@ -193,13 +184,13 @@ def get_rate_mpoint_source(sources, max_depth=200, *args, **kwargs):
     rates = []
     bin_width = []
     for src in sources:
-        for pt in src:
-            factor = depth_fraction(pt, max_depth)
-            if factor == 0:
-                continue
-            points.append(Point(pt.location.longitude, pt.location.latitude))
-            rates.append([(i, j * factor) for (i, j) in pt.get_annual_occurrence_rates()])
-            bin_width.append(getattr(pt.mfd, "bin_width", None))
+        factor = depth_fraction(src, max_depth)
+        if factor == 0:
+            continue
+        for mfd, pt in zip(src.mfd, src.mesh):
+            points.append(Point(pt.longitude, pt.latitude))
+            rates.append([(i, j * factor) for (i, j) in mfd.get_annual_occurrence_rates()])
+            bin_width.append(getattr(mfd, "bin_width", None))
     return points, rates, bin_width
 
 
@@ -291,6 +282,7 @@ def intersect_geom2grid(geometries, csep_grid, equal_area=True):
         list: ``[indices, fractions]`` per geometry.
     """
     out = []
+    cells = csep_grid.geometry.to_numpy()
     pts = [i for i, g in enumerate(geometries) if isinstance(g, Point)]
     if pts:
         gdf = gpd.GeoDataFrame(geometry=[geometries[i] for i in pts])
@@ -311,8 +303,8 @@ def intersect_geom2grid(geometries, csep_grid, equal_area=True):
             else:
                 out.append([np.array(int(i)), 1])
         elif isinstance(geom, (Polygon, LineString)) or hasattr(geom, "geoms"):
-            idxs = np.flatnonzero(csep_grid.intersects(geom))
-            parts = [geom] + [csep_grid.geometry.iloc[i].intersection(geom) for i in idxs]
+            idxs = np.sort(csep_grid.sindex.query(geom, predicate="intersects"))
+            parts = [geom, *shapely.intersection(cells[idxs], geom)]
             if equal_area:
                 c = geom.centroid
                 tr = pyproj.Transformer.from_crs(
@@ -329,45 +321,81 @@ def intersect_geom2grid(geometries, csep_grid, equal_area=True):
     return out
 
 
+def points2cells(xy, size, origins, dh):
+    """Maps points to grid cells, as flat arrays.
+
+    Each point goes to the cell containing it (``size=0``), or is spread over the cells
+    overlapped by a square of side ``size`` centred on it, by overlap area.
+
+    Args:
+        xy (numpy.ndarray): Point coordinates, shape (N, 2).
+        size (float): Side of the square (degrees), or 0.
+        origins (numpy.ndarray): Lower-left corners of the grid cells, shape (M, 2).
+        dh (float): Grid spacing (degrees).
+
+    Returns:
+        tuple: Point index, cell index and fraction arrays.
+    """
+    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+    off = np.floor(origins.min(axis=0) / dh) - 2
+    key = lambda i, j: (i - off[0]).astype(np.int64) * 2**31 + (j - off[1]).astype(
+        np.int64
+    )  # noqa
+    ij = np.rint(origins / dh)
+    ref = key(ij[:, 0], ij[:, 1])
+    order = np.argsort(ref)
+    ref = ref[order]
+
+    if size:
+        x0, y0 = xy[:, 0] - size / 2, xy[:, 1] - size / 2
+        x1, y1 = x0 + size, y0 + size
+        n = int(np.ceil(size / dh)) + 1
+        i0, j0 = np.floor(x0 / dh + 1e-9), np.floor(y0 / dh + 1e-9)
+        pid, ci, cj, frac = [], [], [], []
+        for a in range(n):
+            i = i0 + a
+            fx = np.clip(np.minimum(x1, (i + 1) * dh) - np.maximum(x0, i * dh), 0, None)
+            for b in range(n):
+                j = j0 + b
+                fy = np.clip(np.minimum(y1, (j + 1) * dh) - np.maximum(y0, j * dh), 0, None)
+                pid.append(np.arange(len(xy)))
+                ci.append(i)
+                cj.append(j)
+                frac.append(fx * fy / size**2)
+        pid, ci, cj, frac = map(np.concatenate, (pid, ci, cj, frac))
+    else:
+        pid = np.arange(len(xy))
+        ci = np.floor((xy[:, 0] - origins[:, 0].min()) / dh + 1e-6) + np.rint(
+            origins[:, 0].min() / dh
+        )
+        cj = np.floor((xy[:, 1] - origins[:, 1].min()) / dh + 1e-6) + np.rint(
+            origins[:, 1].min() / dh
+        )
+        frac = np.ones(len(xy))
+    k = key(ci, cj)
+    pos = np.clip(np.searchsorted(ref, k), 0, len(ref) - 1)
+    ok = (ref[pos] == k) & (frac > 0)
+    return pid[ok], order[pos[ok]], frac[ok]
+
+
 def points2grid(points, size, origins, dh):
-    """
-    Spread point sources over grid cells by the area overlap of a square cell
-    of side `size` centred on each point.
+    """Spreads point sources over grid cells (see ``points2cells``), per point.
 
-    Parameters
-    ----------
-    points : list of shapely.geometry.Point
-    size : float
-        Side of the native source cell (degrees).
-    origins : numpy.ndarray
-        Lower-left corners of the grid cells, shape (N, 2).
-    dh : float
-        Grid spacing (degrees).
+    Args:
+        points (list): shapely Points.
+        size (float): Side of the native source cell (degrees).
+        origins (numpy.ndarray): Lower-left corners of the grid cells, shape (N, 2).
+        dh (float): Grid spacing (degrees).
 
-    Returns
-    -------
-    list of [numpy.ndarray, numpy.ndarray]
-        Cell indices and fractions per point (fractions sum to the share of the
-        native cell inside the grid).
+    Returns:
+        list: ``[indices, fractions]`` per point.
     """
-    key = {(int(i), int(j)): n for n, (i, j) in enumerate(np.rint(origins / dh).astype(int))}
-    out = []
-    for p in points:
-        x0, x1 = p.x - size / 2, p.x + size / 2
-        y0, y1 = p.y - size / 2, p.y + size / 2
-        ix = range(int(np.floor(x0 / dh + 1e-9)), int(np.ceil(x1 / dh - 1e-9)))
-        iy = range(int(np.floor(y0 / dh + 1e-9)), int(np.ceil(y1 / dh - 1e-9)))
-        idx, frac = [], []
-        for i in ix:
-            fx = max(0.0, min(x1, (i + 1) * dh) - max(x0, i * dh))
-            for j in iy:
-                fy = max(0.0, min(y1, (j + 1) * dh) - max(y0, j * dh))
-                n = key.get((i, j))
-                if n is not None and fx * fy > 0:
-                    idx.append(n)
-                    frac.append(fx * fy / size**2)
-        out.append([np.array(idx, dtype=int), np.array(frac)[:, None]])
-    return out
+    pid, cell, frac = points2cells([(p.x, p.y) for p in points], size, origins, dh)
+    split = np.searchsorted(pid, np.arange(len(points) + 1))
+    return [
+        [cell[split[n] : split[n + 1]], frac[split[n] : split[n + 1], None]]
+        for n in range(len(points))
+    ]
 
 
 def project_mfd(rates, magnitudes, bin_width=None, method="center", right_continuous=True):
@@ -478,33 +506,40 @@ def return_rates(
             max_depth=max_depth,
             point_cell=point_cell,
         )
-    csep_grid = gpd.GeoDataFrame(
-        geometry=[
-            Polygon([i.points[0], i.points[3], i.points[2], i.points[1]])
-            for i in region.polygons
-        ]
-    )
-    data = np.zeros((len(csep_grid), len(mags)))
+    origins = region.origins()
+    csep_grid = gpd.GeoDataFrame(geometry=shapely.box(*origins.T, *(origins + region.dh).T))
+    data = np.zeros((len(origins), len(mags)))
     diag = {}
 
     log.info(f"Processing {len(sources)} sources")
     for name, grp, func in groups:
-        geoms, rates, bws = func(grp, max_depth=max_depth, buffer=buffer)
+        geoms, rates, _ = func(grp, max_depth=max_depth, buffer=buffer)
+        if not geoms:
+            continue
         log.info(f"Intersecting {len(geoms)} {name} with CSEP grid")
-        if point_cell and func in (get_rate_point_source, get_rate_mpoint_source):
-            maps = points2grid(geoms, point_cell, region.origins(), region.dh)
+        if all(isinstance(g, Point) for g in geoms):
+            size = point_cell if func in (get_rate_point_source, get_rate_mpoint_source) else 0
+            gid, cell, frac = points2cells(
+                [(g.x, g.y) for g in geoms], size, origins, region.dh
+            )
         else:
             maps = intersect_geom2grid(geoms, csep_grid)
+            gid = np.concatenate([np.full(np.size(i), n) for n, (i, _) in enumerate(maps)])
+            cell = np.concatenate([np.ravel(i) for i, _ in maps]).astype(int)
+            frac = np.concatenate([np.ravel(f) * np.ones(np.size(i)) for i, f in maps])
 
-        total = 0.0
-        for (idx, frac), rate, bw in zip(maps, rates, bws):
-            if np.size(idx) == 0:
-                continue
-            mfd = project_mfd(rate, mags, bw, method="center")
-            data[idx] += np.squeeze(frac * mfd)
-            total += np.sum(frac) * mfd.sum()
-        diag[name] = total
-        log.debug(f"{name} rate in forecast: {total:.6g}")
+        # MFD of each geometry on the CSEP bins, by bin centre (last bin open)
+        n = np.array([len(r) for r in rates])
+        mr = np.concatenate([np.asarray(r, dtype=float).reshape(-1, 2) for r in rates])
+        b = np.searchsorted(mags, mr[:, 0] + 1e-9, side="right") - 1
+        ok = b >= 0
+        mfd = np.zeros((len(geoms), len(mags)))
+        np.add.at(mfd, (np.repeat(np.arange(len(geoms)), n)[ok], b[ok]), mr[ok, 1])
+
+        alloc = scipy.sparse.csr_matrix((frac, (cell, gid)), shape=(len(origins), len(geoms)))
+        data += alloc @ mfd
+        diag[name] = float(np.sum(frac * mfd.sum(axis=1)[gid]))
+        log.debug(f"{name} rate in forecast: {diag[name]:.6g}")
 
     forecast = GriddedForecast(data=data, region=region, magnitudes=mags)
     log.info(f"Forecast total rate: {data.sum():.6g}")
