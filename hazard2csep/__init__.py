@@ -11,4 +11,4 @@ from hazard2csep import forecast_lib  # noqa: E402
 from hazard2csep import sm_lib  # noqa: E402
 from hazard2csep import logger  # noqa: E402
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
