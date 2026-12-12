@@ -82,6 +82,18 @@ unzip eshm13/SHARE_OQ_input_20140807/source_models.zip -d eshm13/SHARE_OQ_input_
 ```
 
 
+## Citation
+
+If you use hazard2csep, please cite it with the metadata in [CITATION.cff](CITATION.cff) (GitHub's "Cite this repository" button), or as:
+
+Iturrieta, P., Savran, W. H., Khawaja, A. M., Bayona, J. A., Schorlemmer, D., Silva, F., Maechling, P. J., & Werner, M. J. hazard2csep: From seismic hazard models to testable earthquake forecasts. Zenodo. https://doi.org/10.5281/zenodo.23812075
+
+The DOI above always resolves to the latest version; each release has its own version DOI on Zenodo.
+
+## Acknowledgements
+
+hazard2csep was developed within the EU project Geo-INQUIRE (Grant Agreement No. 101058518).
+
 ## References and Links
 
 * pyCSEP: https://github.com/SCECcode/pycsep
