@@ -19,17 +19,25 @@ The tool has the following main functionalities:
 
 ```shell
 conda env create -f environment.yml
-pip install -e .
+conda activate hazard2csep
+pip install --no-deps -e .
 ```
 
-or
+Dependencies are pinned to the tested versions (`openquake.engine` 3.19, `pycsep` 0.8.2+, python < 3.13).
+Installing `openquake.engine` with pip alone does not pin its own dependencies; use conda-forge, or
+GEM's requirement files for your python version and platform (see the oq-engine repository).
 
-```shell
-conda create -n hazard2csep
-conda install -c conda-forge pycsep
-conda install -c conda-forge openquake.engine
-pip install -e .
-```
+## Projection rules
+
+The forecast is the expected number of OpenQuake rupture hypocentres per cell and magnitude bin:
+
+* Magnitudes: each MFD bin goes to the CSEP bin that contains its centre, which is the magnitude
+  OpenQuake gives to its ruptures. The last CSEP bin is open, as in pyCSEP.
+* Depth (`max_depth`): point, multi-point and area sources keep the share of their hypocentral
+  depth distribution at or above `max_depth`. Faults keep the share of their surface above it.
+* Space: points go to the cell containing them (or are spread over `--point-cell`). Area sources
+  and fault surface projections are shared by equal area; vertical faults by trace length.
+* Region: when not given, it is made of the cells that receive rate.
 
 ## Get Regions
 

@@ -7,19 +7,18 @@ from shapely.geometry import Polygon
 
 from hazard2csep import sm_lib
 
-
 # -------------------------------------------------------------------------
 # Fixtures / paths (mirror test_sources.py style)
 # -------------------------------------------------------------------------
 _SRC_FOLDERS = [
-    'area_src',
-    'complexfault_src',
-    'simplefault_src',
-    'point_src',
-    'multipoint_src',
-    'simplefault_areasource_src',
-    'simplefault_multipoint_src',
-    'complexfault_crop_src',
+    "area_src",
+    "complexfault_src",
+    "simplefault_src",
+    "point_src",
+    "multipoint_src",
+    "simplefault_areasource_src",
+    "simplefault_multipoint_src",
+    "complexfault_crop_src",
 ]
 
 
@@ -80,7 +79,9 @@ def test_cleaner_range_reversed():
 # parse_source_model + parse_srcs on REAL XMLs
 # -------------------------------------------------------------------------
 def test_parse_source_model_and_srcs_real_xml():
-    print("\n[sm_lib.parse_source_model + sm_lib.parse_srcs] test_parse_source_model_and_srcs_real_xml")
+    print(
+        "\n[sm_lib.parse_source_model + sm_lib.parse_srcs] test_parse_source_model_and_srcs_real_xml"
+    )
 
     for path in _test_src_xml_paths():
         print(f"  -> source model file: {path}")
@@ -115,7 +116,9 @@ class DummySrc:
 
 
 def test_parse_fault_source_buffer_match_and_fallback(tmp_path):
-    print("\n[sm_lib.parse_fault_source_buffer] test_parse_fault_source_buffer_match_and_fallback")
+    print(
+        "\n[sm_lib.parse_fault_source_buffer] test_parse_fault_source_buffer_match_and_fallback"
+    )
 
     # Build a small GeoDataFrame with one matching and one non-matching ID
     polys = [
@@ -209,8 +212,7 @@ def test_parse_logictree_files_realistic(tmp_path):
 
     # Clean up whitespace and empty tokens
     clean_branches = {
-        bid: [f.strip() for f in files if f.strip()]
-        for bid, files in branches.items()
+        bid: [f.strip() for f in files if f.strip()] for bid, files in branches.items()
     }
 
     print("  cleaned branches dict:", clean_branches)

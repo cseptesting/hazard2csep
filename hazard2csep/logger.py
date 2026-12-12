@@ -1,12 +1,13 @@
 import logging.config
 
-LOG_NAME = 'hazard2csep.log'
+LOG_NAME = "hazard2csep.log"
 LOGGING_CONFIG = {
     "version": 1,
     "formatters": {
         "default": {
-            "format": '%(asctime)s %(levelname)s - %(message)s',
-            "datefmt": '%Y-%m-%d %H:%M:%S'},
+            "format": "%(asctime)s %(levelname)s - %(message)s",
+            "datefmt": "%Y-%m-%d %H:%M:%S",
+        },
     },
     "handlers": {
         "console": {
@@ -16,31 +17,25 @@ LOGGING_CONFIG = {
             "stream": "ext://sys.stdout",
         }
     },
-    'loggers': {
-        'hazard2csepLogger': {
-            'level': 'DEBUG',
-            'handlers': ['console'],
-            'propagate': False
-        }
+    "loggers": {
+        "hazard2csepLogger": {"level": "DEBUG", "handlers": ["console"], "propagate": False}
     },
-    'root': {
-        'level': 'INFO',
-        'handlers': ['console']}
+    "root": {"level": "INFO", "handlers": ["console"]},
 }
 
 
 def add_fhandler(filename):
     formatter = logging.Formatter(
-        fmt=LOGGING_CONFIG['formatters']['default']['format'],
-        datefmt=LOGGING_CONFIG['formatters']['default']['datefmt']
+        fmt=LOGGING_CONFIG["formatters"]["default"]["format"],
+        datefmt=LOGGING_CONFIG["formatters"]["default"]["datefmt"],
     )
     fhandler = logging.FileHandler(filename)
     fhandler.setFormatter(formatter)
     fhandler.setLevel(logging.DEBUG)
 
-    logging.getLogger('hazard2csepLogger').addHandler(fhandler)
+    logging.getLogger("hazard2csepLogger").addHandler(fhandler)
 
 
 logging.config.dictConfig(LOGGING_CONFIG)
-logging.getLogger('numexpr').setLevel(logging.WARNING)
-logging.getLogger('matplotlib').setLevel(logging.CRITICAL)
+logging.getLogger("numexpr").setLevel(logging.WARNING)
+logging.getLogger("matplotlib").setLevel(logging.CRITICAL)

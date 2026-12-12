@@ -12,20 +12,22 @@ from csep.core.forecasts import GriddedForecast
 from hazard2csep import sm_lib
 from hazard2csep import forecast_lib
 
-
 # -------------------------------------------------------------------------
 # Fixtures / paths (mirror test_sources.py style)
 # -------------------------------------------------------------------------
-_SRC_FOLDERS = [os.path.join(i) for i in [
-    'area_src',
-    'complexfault_src',
-    'simplefault_src',
-    'point_src',
-    'multipoint_src',
-    'simplefault_areasource_src',
-    'simplefault_multipoint_src',
-    'complexfault_crop_src'
-]]
+_SRC_FOLDERS = [
+    os.path.join(i)
+    for i in [
+        "area_src",
+        "complexfault_src",
+        "simplefault_src",
+        "point_src",
+        "multipoint_src",
+        "simplefault_areasource_src",
+        "simplefault_multipoint_src",
+        "complexfault_crop_src",
+    ]
+]
 
 
 def _test_src_xml_paths():
@@ -40,11 +42,13 @@ def test_project_mfd_center_simple():
     print("\n[forecast_lib.project_mfd] test_project_mfd_center_simple")
 
     # Three source bins, centers at 5.05, 5.15, 5.25 with rate 1 each
-    src = np.array([
-        [5.05, 1.0],
-        [5.15, 1.0],
-        [5.25, 1.0],
-    ])
+    src = np.array(
+        [
+            [5.05, 1.0],
+            [5.15, 1.0],
+            [5.25, 1.0],
+        ]
+    )
     # Target bins left edges: [5.0, 5.1, 5.2]
     mags = np.array([5.0, 5.1, 5.2])
 
@@ -93,6 +97,8 @@ def test_project_mfd_overlap_single_bin_uses_bin_width():
     print("  actual:", actual)
     np.testing.assert_allclose(actual.sum(), 10.0)
     assert actual[0] > 0.0
+
+
 def test_project_mfd_overlap_nonuniform_target_raises():
     print("\n[forecast_lib.project_mfd] test_project_mfd_overlap_nonuniform_target_raises")
 
@@ -135,10 +141,9 @@ def test_project_mfd_preserves_total_for_real_source():
     print("sum rebinned:", rebinned.sum())
 
     np.testing.assert_allclose(
-        src_rates[src_mags >= min_mag].sum(),
-        rebinned.sum(),
-        rtol=1e-5, atol=1e-8
+        src_rates[src_mags >= min_mag].sum(), rebinned.sum(), rtol=1e-5, atol=1e-8
     )
+
 
 # -------------------------------------------------------------------------
 # intersect_geom2grid
@@ -153,8 +158,11 @@ def _make_simple_grid_gdf():
     ]
     return gpd.GeoDataFrame({"geometry": polys})
 
+
 def test_intersect_geom2grid_polygons_multiple_cells():
-    print("\n[forecast_lib.intersect_geom2grid] test_intersect_geom2grid_polygons_multiple_cells")
+    print(
+        "\n[forecast_lib.intersect_geom2grid] test_intersect_geom2grid_polygons_multiple_cells"
+    )
 
     csep_grid = _make_simple_grid_gdf()
     # Polygon covering bottom row (y in [0,1])
@@ -182,8 +190,6 @@ def test_intersect_geom2grid_polygons_multiple_cells():
         if idx in (2, 3):
             print(f"  cell {idx} frac (should be ~0):", frac[i])
             assert abs(frac[i]) < 1e-10
-
-
 
 
 def test_intersect_geom2grid_points_basic():
@@ -223,8 +229,7 @@ def test_write_read_forecast_roundtrip(tmp_path):
 
     region = CartesianGrid2D(polys, dh)
     mags = np.array([5.0, 5.1])
-    data = np.array([[0.1, 0.2],
-                     [0.3, 0.4]])
+    data = np.array([[0.1, 0.2], [0.3, 0.4]])
 
     original = GriddedForecast(data=data, region=region, magnitudes=mags)
 
@@ -260,18 +265,13 @@ def test_return_rates_per_source_matches_total_rate():
 
         src_model = sm_lib.parse_source_model(sm_file)
         for src in sm_lib.parse_srcs(src_model):
-            print(f"    source_id: {getattr(src, 'source_id', 'N/A')}, type: {src.__class__.__name__}")
+            print(
+                f"    source_id: {getattr(src, 'source_id', 'N/A')}, type: {src.__class__.__name__}"
+            )
 
-            forecast = forecast_lib.return_rates([src],
-                                                 min_mag=min_mag,
-                                                 max_mag=max_mag,
-                                                 dm=dm)
+            forecast = forecast_lib.return_rates([src], min_mag=min_mag, max_mag=max_mag, dm=dm)
 
-            mag_rates = src.get_annual_occurrence_rates()
-            src_mags = np.array([m for (m, _) in mag_rates])
-            src_rates = np.array([r for (_, r) in mag_rates])
-
-            used_rates = src_rates[src_mags >= min_mag]
+            used_rates = np.array(_rate_above(src, min_mag))
 
             print("      expected magnitudes:", expected_mags)
             print("      forecast magnitudes:", forecast.magnitudes)
@@ -279,7 +279,9 @@ def test_return_rates_per_source_matches_total_rate():
             print("      sum forecast.data:", forecast.data.sum())
 
             np.testing.assert_allclose(forecast.magnitudes, expected_mags)
-            np.testing.assert_allclose(used_rates.sum(), forecast.data.sum(), rtol=1e-5, atol=1e-8)
+            np.testing.assert_allclose(
+                used_rates.sum(), forecast.data.sum(), rtol=1e-5, atol=1e-8
+            )
 
 
 def test_return_rates_shape_and_nonzero_for_simple_case():
@@ -297,10 +299,7 @@ def test_return_rates_shape_and_nonzero_for_simple_case():
     max_mag = 8.1
     dm = 0.2
 
-    forecast = forecast_lib.return_rates([src],
-                                         min_mag=min_mag,
-                                         max_mag=max_mag,
-                                         dm=dm)
+    forecast = forecast_lib.return_rates([src], min_mag=min_mag, max_mag=max_mag, dm=dm)
 
     print("  forecast magnitudes:", forecast.magnitudes)
     print("  forecast data shape:", forecast.data.shape)
@@ -312,6 +311,7 @@ def test_return_rates_shape_and_nonzero_for_simple_case():
     # Some non-zero content expected
     assert forecast.data.sum() > 0.0
 
+
 import os
 import numpy as np
 
@@ -322,7 +322,6 @@ from openquake.hazardlib.source.multi_point import MultiPointSource
 
 from hazard2csep import sm_lib
 from hazard2csep import forecast_lib
-
 
 # Reuse same structure as test_sources.py
 _SRC_FOLDERS = [
@@ -348,13 +347,16 @@ def _load_first_src_of_type(folder, cls):
     raise RuntimeError(f"No {cls.__name__} found in {sm_file}")
 
 
+def _rate_above(src, min_mag):
+    """Source rate of the MFD bins centred at or above min_mag (OpenQuake rupture mags)."""
+    subs = list(src) if isinstance(src, MultiPointSource) else [src]
+    return sum(
+        v for sub in subs for c, v in sub.get_annual_occurrence_rates() if c >= min_mag - 1e-9
+    )
+
+
 def _compute_expected_truncated_rate(src, min_mag):
-    """Sum of src rates for mags >= min_mag."""
-    mag_rates = src.get_annual_occurrence_rates()
-    mags = np.array([m for (m, _) in mag_rates])
-    vals = np.array([v for (_, v) in mag_rates])
-    used = vals[mags >= min_mag]
-    return used.sum()
+    return _rate_above(src, min_mag)
 
 
 def test_return_rates_area_source_from_xml():
@@ -441,6 +443,8 @@ def test_return_rates_multipoint_source_from_xml():
     print("  actual_total_rate (forecast):", actual_total)
 
     np.testing.assert_allclose(expected_total, actual_total, rtol=1e-6)
+
+
 def test_multipoint_rate_conservation_above_min_mag():
     src_model = sm_lib.parse_source_model("multipoint_src/test_src.xml")
     mps = sm_lib.parse_srcs(src_model)[0]  # MultiPointSource
@@ -450,42 +454,41 @@ def test_multipoint_rate_conservation_above_min_mag():
 
     min_mag = 5.0
     max_mag = 8.4
-    dm      = 0.1
-    mags    = np.arange(min_mag, max_mag + dm / 2, dm)
+    dm = 0.1
+    mags = np.arange(min_mag, max_mag + dm / 2, dm)
 
     total_true_above_min = 0.0
     total_rebinned = 0.0
 
     for rate, bw in zip(rates_list, bin_widths):
         centers = np.array([m for m, _ in rate])
-        values  = np.array([v for _, v in rate])
+        values = np.array([v for _, v in rate])
 
-        total_true_above_min += values[centers >= min_mag].sum()
+        total_true_above_min += values[centers >= min_mag - 1e-9].sum()
 
         reb = forecast_lib.project_mfd(rate, mags, bin_width=bw)
         total_rebinned += reb.sum()
 
     assert np.isclose(total_rebinned, total_true_above_min)
+
+
 def test_complex_fault_rate_conservation():
     src_model = sm_lib.parse_source_model("complexfault_src/test_src.xml")
     src = sm_lib.parse_srcs(src_model)[0]  # ComplexFaultSource
 
-    polygons, rates_list, bin_widths = forecast_lib.get_rate_complex_fault(
-        [src],
-        max_depth=200
-    )
+    polygons, rates_list, bin_widths = forecast_lib.get_rate_complex_fault([src], max_depth=200)
 
     min_mag = 5.0
     max_mag = 8.4
-    dm      = 0.1
-    mags    = np.arange(min_mag, max_mag + dm / 2, dm)
+    dm = 0.1
+    mags = np.arange(min_mag, max_mag + dm / 2, dm)
 
     total_true = 0.0
     total_rebinned = 0.0
 
     for rate, bw in zip(rates_list, bin_widths):
         centers = np.array([m for m, _ in rate])
-        values  = np.array([v for _, v in rate])
+        values = np.array([v for _, v in rate])
         total_true += values.sum()
         total_rebinned += forecast_lib.project_mfd(rate, mags, bw).sum()
 
@@ -494,7 +497,7 @@ def test_complex_fault_rate_conservation():
 
 def test_projection_rates_multi_source():
     for _DIR in _SRC_FOLDERS:
-        _PATH = os.path.join(_DIR, 'test_src.xml')
+        _PATH = os.path.join(_DIR, "test_src.xml")
         src_model = sm_lib.parse_source_model(_PATH)
         srcs = list(sm_lib.parse_srcs(src_model))
 
@@ -502,30 +505,19 @@ def test_projection_rates_multi_source():
         max_mag = 8.4
         dm = 0.1
 
-        forecast_all = forecast_lib.return_rates(
-            srcs, min_mag=min_mag, max_mag=max_mag, dm=dm
-        )
+        forecast_all = forecast_lib.return_rates(srcs, min_mag=min_mag, max_mag=max_mag, dm=dm)
 
         # Sum of src_mfd rates above min_mag vs forecast_total
-        src_total = 0.0
-        for src in srcs:
-            mag_rates = src.get_annual_occurrence_rates()
-            src_mags = np.array([m for m, _ in mag_rates])
-            src_rates = np.array([r for _, r in mag_rates])
-            src_total += src_rates[src_mags >= min_mag].sum()
+        src_total = sum(_rate_above(src, min_mag) for src in srcs)
 
-        np.testing.assert_allclose(src_total, forecast_all.data.sum(),
-                                   atol=1e-3,
-                                   rtol=5e-3)
+        np.testing.assert_allclose(src_total, forecast_all.data.sum(), atol=1e-3, rtol=5e-3)
 
         # Order invariance
         shuffled = srcs[::-1]  # or random.shuffle copy
         forecast_shuffled = forecast_lib.return_rates(
             shuffled, min_mag=min_mag, max_mag=max_mag, dm=dm
         )
-        np.testing.assert_allclose(
-            forecast_all.data, forecast_shuffled.data
-        )
+        np.testing.assert_allclose(forecast_all.data, forecast_shuffled.data)
         forecast, diagnostics = forecast_lib.return_rates(
             srcs,
             min_mag=min_mag,
@@ -534,7 +526,7 @@ def test_projection_rates_multi_source():
             return_diag=True,
         )
 
-        group_rebinned_total = sum(g["rebinned_total_rate"] for g in diagnostics["groups"])
+        group_rebinned_total = sum(diagnostics.values())
 
         np.testing.assert_allclose(group_rebinned_total, forecast.data.sum())
 
@@ -542,7 +534,7 @@ def test_projection_rates_multi_source():
 def test_projection_rates_mag_window_consistency():
     for _DIR in _SRC_FOLDERS:
         print(_DIR)
-        _PATH = os.path.join(_DIR, 'test_src.xml')
+        _PATH = os.path.join(_DIR, "test_src.xml")
         src_model = sm_lib.parse_source_model(_PATH)
         srcs = list(sm_lib.parse_srcs(src_model))
 
@@ -576,17 +568,24 @@ def test_projection_rates_mag_window_consistency():
 
         # And that data are identical in the overlapping window
         np.testing.assert_allclose(
-            fore_full.data[:, mask],
-            fore_sub.data,
+            fore_full.data[:, mask][:, :-1],
+            fore_sub.data[:, :-1],
             rtol=1e-6,
             atol=1e-9,
-
+        )
+        # the last bin is open, so it holds the full rate above it
+        np.testing.assert_allclose(
+            fore_full.data[:, fore_full.magnitudes >= max2 - 1e-6].sum(axis=1),
+            fore_sub.data[:, -1],
+            rtol=1e-6,
+            atol=1e-9,
         )
 
 
 from openquake.hazardlib.source import PointSource
 from openquake.hazardlib.mfd import TruncatedGRMFD
-from openquake.hazardlib.geo.point import Point
+from openquake.hazardlib.geo.point import Point as OQPoint
+
 
 def make_toy_point_source():
     mfd = TruncatedGRMFD(
@@ -606,9 +605,8 @@ def make_toy_point_source():
         rupture_aspect_ratio=1.0,
         upper_seismogenic_depth=0.0,
         lower_seismogenic_depth=15.0,
-        location=Point(13.0, 43.0),
+        location=OQPoint(13.0, 43.0),
         nodal_plane_distribution=None,
         hypocenter_distribution=None,
     )
     return src
-

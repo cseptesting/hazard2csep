@@ -1,4 +1,6 @@
 import csep.models
+import pyproj
+import scipy.sparse
 import shapely
 from csep.core.regions import CartesianGrid2D
 from csep.core.forecasts import GriddedForecast
@@ -7,21 +9,19 @@ from openquake.hazardlib.source.simple_fault import SimpleFaultSource
 from openquake.hazardlib.source.area import AreaSource
 from openquake.hazardlib.source.point import PointSource
 from openquake.hazardlib.source.multi_point import MultiPointSource
-from openquake.hazardlib.geo.surface import (ComplexFaultSurface,
-                                             SimpleFaultSurface)
+from openquake.hazardlib.geo.surface import ComplexFaultSurface, SimpleFaultSurface
 from openquake.hazardlib.geo.mesh import RectangularMesh
 
-
-from multiprocessing import Pool
 import numpy as np
 from hazard2csep import region_lib
-from shapely.geometry import Polygon, Point
+from shapely.geometry import Polygon, Point, LineString
 import geopandas as gpd
 from hazard2csep import sm_lib
 import pandas
 
 import logging
-log = logging.getLogger('hazard2csepLogger')
+
+log = logging.getLogger("hazard2csepLogger")
 
 
 def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
@@ -41,8 +41,10 @@ def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
             continue
 
         # Approximation to get the fault spacing from trace resolution
-        mesh_spacing = np.min(np.sum(np.diff(src.fault_trace.coo[:, :2],
-                                             axis=0)**2, axis=1)**0.5) * 110.
+        mesh_spacing = (
+            np.min(np.sum(np.diff(src.fault_trace.coo[:, :2], axis=0) ** 2, axis=1) ** 0.5)
+            * 110.0
+        )
 
         surf = SimpleFaultSurface.from_fault_data(
             src.fault_trace,
@@ -50,7 +52,8 @@ def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
             src.lower_seismogenic_depth,
             src.dip,
             # minimum resolution of ~ dh/2
-            max(mesh_spacing, 5))
+            max(mesh_spacing, 5),
+        )
         area_factor = 1
 
         if src.lower_seismogenic_depth >= max_depth:
@@ -61,58 +64,88 @@ def get_rate_simple_fault(sources, max_depth=200, buffer=0, *args, **kwargs):
                 # cut by max depth if fault extends
                 max_depth,
                 src.dip,
-                max(mesh_spacing, 5))
+                max(mesh_spacing, 5),
+            )
             area_factor = surf.get_area() / area_0
 
-        rate = [(i, j * area_factor) for (i, j)
-                in src.get_annual_occurrence_rates()]
+        rate = [(i, j * area_factor) for (i, j) in src.get_annual_occurrence_rates()]
 
         rates.append(rate)
 
-        if not hasattr(src, 'buffer_polygon'):
-            polygons.append(shapely.geometry.Polygon(
-                    [(i, j) for i, j in zip(*surf.get_surface_boundaries())]))
-        else:
+        if hasattr(src, "buffer_polygon"):
             polygons.append(src.buffer_polygon)
-        bin_width.append(src.mfd.bin_width)
+        else:
+            poly = Polygon([(i, j) for i, j in zip(*surf.get_surface_boundaries())])
+            # vertical faults project onto their trace
+            if not poly.is_valid or poly.area < 1e-8:
+                poly = LineString(src.fault_trace.coo[:, :2])
+            polygons.append(poly)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     if isinstance(buffer, (int, float)) and buffer != 0:
         polygons = [i.buffer(buffer) for i in polygons]
 
     return polygons, rates, bin_width
 
 
-def get_rate_complex_fault(sources, max_depth=200, *args, **kwargs):
+def get_rate_complex_fault(sources, max_depth=200, mesh_spacing=5.0, *args, **kwargs):
 
     polygons = []
     rates = []
     bin_width = []
     for src in sources:
-
-        # Select automating spacing according to fault edges resolution
-        # rupt_spacing = np.hstack([
-        #     np.sum(np.diff(i.coo[:, :2],axis=0)**2, axis=1)**0.5 * 110.
-        #     for i in src.edges]).min()
-        rupt_spacing = 2.
-
-        surf_0 = ComplexFaultSurface.from_fault_data(
-            src.edges,
-            # minimum resolution of ~ dh/2
-            max(rupt_spacing, 2))
+        # mesh spacing (km) of about half a 0.1 deg cell
+        surf_0 = ComplexFaultSurface.from_fault_data(src.edges, mesh_spacing)
 
         depths = np.array([i[0] for i in surf_0.mesh.depths])
 
-        depth_idx = np.argwhere(depths <= max_depth).squeeze()
-        rec_mesh = RectangularMesh(surf_0.mesh.lons[depth_idx],
-                                   surf_0.mesh.lats[depth_idx],
-                                   surf_0.mesh.depths[depth_idx])
+        depth_idx = np.flatnonzero(depths <= max_depth)
+        if depth_idx.size == 0:
+            continue
+        if depth_idx.size == 1:
+            log.warning(
+                f"Complex fault {src.source_id} has a single mesh row above {max_depth} km."
+                f" Skipping it"
+            )
+            continue
+        rec_mesh = RectangularMesh(
+            surf_0.mesh.lons[depth_idx],
+            surf_0.mesh.lats[depth_idx],
+            surf_0.mesh.depths[depth_idx],
+        )
         surf = ComplexFaultSurface(rec_mesh)
-        area_factor = surf.get_area()/surf_0.get_area()
-        rates.append([(i, j * area_factor) for (i, j)
-                      in src.get_annual_occurrence_rates()])
-        polygons.append(shapely.geometry.Polygon(
-            [(i, j) for i, j in zip(*surf.get_surface_boundaries())]))
-        bin_width.append(src.mfd.bin_width)
+        area_factor = surf.get_area() / surf_0.get_area()
+        rates.append([(i, j * area_factor) for (i, j) in src.get_annual_occurrence_rates()])
+        polygons.append(
+            shapely.geometry.Polygon([(i, j) for i, j in zip(*surf.get_surface_boundaries())])
+        )
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return polygons, rates, bin_width
+
+
+def depth_fraction(src, max_depth):
+    """Fraction of a point-type source's rate with hypocentres above ``max_depth``.
+
+    OpenQuake places the hypocentres of point, multi-point and area source ruptures at the
+    depths of their ``hypocenter_distribution``, so the fraction is the probability mass at
+    or above ``max_depth``. Without a hypocentral distribution, rates are taken as uniform
+    between the upper and lower seismogenic depths.
+
+    Args:
+        src: OpenQuake point-type source.
+        max_depth (float): Depth cut-off (km).
+
+    Returns:
+        float: Fraction in [0, 1].
+    """
+    hdd = getattr(src, "hypocenter_distribution", None)
+    if hdd is not None:
+        return float(sum(p for p, d in hdd.data if d <= max_depth))
+    top, bot = src.upper_seismogenic_depth, src.lower_seismogenic_depth
+    if top >= max_depth:
+        return 0.0
+    if bot <= max_depth or bot <= top:
+        return 1.0
+    return (max_depth - top) / (bot - top)
 
 
 def get_rate_area_source(sources, max_depth=200, *args, **kwargs):
@@ -120,21 +153,13 @@ def get_rate_area_source(sources, max_depth=200, *args, **kwargs):
     rates = []
     bin_width = []
     for src in sources:
-        if max_depth < src.upper_seismogenic_depth:
+        factor = depth_fraction(src, max_depth)
+        if factor == 0:
             continue
-        elif (src.upper_seismogenic_depth < max_depth <
-              src.lower_seismogenic_depth):
-            factor = (max_depth - src.upper_seismogenic_depth) / (
-                 src.lower_seismogenic_depth - src.upper_seismogenic_depth)
-        else:
-            factor = 1
-
-        poly = Polygon([(i, j) for i, j in zip(src.polygon.lons,
-                                               src.polygon.lats)])
-        rates.append([(i, j * factor) for (i, j)
-                      in src.get_annual_occurrence_rates()])
+        poly = Polygon([(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)])
+        rates.append([(i, j * factor) for (i, j) in src.get_annual_occurrence_rates()])
         polygons.append(poly)
-        bin_width.append(src.mfd.bin_width)
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return polygons, rates, bin_width
 
 
@@ -143,353 +168,384 @@ def get_rate_point_source(sources, max_depth=200, *args, **kwargs):
     points = []
     rates = []
     bin_width = []
-
     for src in sources:
-        if max_depth < src.upper_seismogenic_depth:
+        factor = depth_fraction(src, max_depth)
+        if factor == 0:
             continue
-        elif (src.upper_seismogenic_depth < max_depth <
-              src.lower_seismogenic_depth):
-            factor = (max_depth - src.upper_seismogenic_depth) / (
-             src.lower_seismogenic_depth - src.upper_seismogenic_depth)
-        else:
-            factor = 1
-
-        point = Point(src.location.longitude, src.location.latitude)
-        rates.append([(i, j * factor) for (i, j)
-                      in src.get_annual_occurrence_rates()])
-        points.append(point)
-        bin_width.append(src.mfd.bin_width)
-
+        points.append(Point(src.location.longitude, src.location.latitude))
+        rates.append([(i, j * factor) for (i, j) in src.get_annual_occurrence_rates()])
+        bin_width.append(getattr(src.mfd, "bin_width", None))
     return points, rates, bin_width
 
 
-def get_rate_mpoint_source(sources, *args, **kwargs):
+def get_rate_mpoint_source(sources, max_depth=200, *args, **kwargs):
 
     points = []
     rates = []
     bin_width = []
     for src in sources:
-        for point_src in src:
-            point = Point(point_src.location.longitude,
-                          point_src.location.latitude)
-            rates.append(point_src.get_annual_occurrence_rates())
-            points.append(point)
-            bin_width.append(point_src.mfd.bin_width)
+        factor = depth_fraction(src, max_depth)
+        if factor == 0:
+            continue
+        for mfd, pt in zip(src.mfd, src.mesh):
+            points.append(Point(pt.longitude, pt.latitude))
+            rates.append([(i, j * factor) for (i, j) in mfd.get_annual_occurrence_rates()])
+            bin_width.append(getattr(mfd, "bin_width", None))
     return points, rates, bin_width
 
 
-def intersect_geom2grid(geometries, csep_grid):
+def get_rate_ruptures(sources, max_depth=200, *args, **kwargs):
+    """Rates of any parametric source, from the hypocentres of its ruptures.
 
-    geom2grid_map = []
-    if all(isinstance(geom, Polygon) for geom in geometries):
-        for geom in geometries:
-            if isinstance(geom, Polygon):
-                # Get index map from polygons to cells
-                idxs = np.argwhere(csep_grid.intersects(geom))
-                # Get fraction of area of each cell intersecting polygon
-                frac = np.array([csep_grid.iloc[i].intersection(geom).area
-                                 for i in idxs]) / geom.area
-                geom2grid_map.append([idxs.squeeze(), frac])
+    Used for the source types without a dedicated projection (e.g., characteristic, kite or
+    multi-fault sources). Each rupture is a point at its hypocentre, with its magnitude and
+    annual rate.
 
-    elif all(isinstance(geom, Point) for geom in geometries):
+    Args:
+        sources (list): OpenQuake sources.
+        max_depth (float): Depth cut-off (km) for the hypocentres.
 
-        points = gpd.GeoDataFrame(geometry=geometries)
-        # Get index map from point_sources to grid cells
-        points_in_reg = gpd.tools.sjoin(points, csep_grid,
-                                        predicate='within',
-                                        how='left')
-        # Return index or empty array if point lies outside grid
-        geom2grid_map = [[np.array(int(i)), 1] if not np.isnan(i)
-                         else [np.array([]), np.array([])]
-                         for i in points_in_reg.index_right]
-    else:
-        raise TypeError('Invalid or non-uniform geometry types')
-    return geom2grid_map
-
-
-def points2grid(points, size, origins, dh):
+    Returns:
+        tuple: Points, ``[(mag, rate)]`` per point, and bin widths (None).
     """
-    Spread point sources over grid cells by the area overlap of a square cell
-    of side `size` centred on each point.
+    points = []
+    rates = []
+    for src in sources:
+        for rup in src.iter_ruptures():
+            rate = getattr(rup, "occurrence_rate", np.nan)
+            if not np.isfinite(rate):
+                raise NotImplementedError(
+                    f"Source {src.source_id} ({src.__class__.__name__}) has ruptures without"
+                    f" an occurrence rate and cannot be projected"
+                )
+            hc = rup.hypocenter
+            if hc.depth > max_depth:
+                continue
+            points.append(Point(hc.longitude, hc.latitude))
+            rates.append([(rup.mag, rate)])
+    return points, rates, [None] * len(points)
 
-    Parameters
-    ----------
-    points : list of shapely.geometry.Point
-    size : float
-        Side of the native source cell (degrees).
-    origins : numpy.ndarray
-        Lower-left corners of the grid cells, shape (N, 2).
-    dh : float
-        Grid spacing (degrees).
 
-    Returns
-    -------
-    list of [numpy.ndarray, numpy.ndarray]
-        Cell indices and fractions per point (fractions sum to the share of the
-        native cell inside the grid).
+SOURCE_FUNCS = {
+    SimpleFaultSource: get_rate_simple_fault,
+    ComplexFaultSource: get_rate_complex_fault,
+    AreaSource: get_rate_area_source,
+    PointSource: get_rate_point_source,
+    MultiPointSource: get_rate_mpoint_source,
+}
+
+
+def group_sources(sources):
+    """Groups sources by type, each with the function that gets their rates.
+
+    Types without a dedicated function are projected from their ruptures. Non-parametric
+    sources (rupture probabilities instead of rates) raise an error.
+
+    Args:
+        sources (list): OpenQuake sources.
+
+    Returns:
+        list: ``(type name, sources, function)`` tuples.
     """
-    key = {(int(i), int(j)): n for n, (i, j) in
-           enumerate(np.rint(origins / dh).astype(int))}
+    groups = [
+        (k.__name__, [s for s in sources if isinstance(s, k)], f)
+        for k, f in SOURCE_FUNCS.items()
+    ]
+    other = {}
+    for s in sources:
+        if not isinstance(s, tuple(SOURCE_FUNCS)):
+            other.setdefault(s.__class__.__name__, []).append(s)
+    for name, srcs in other.items():
+        if "NonParametric" in name or not hasattr(srcs[0], "iter_ruptures"):
+            raise NotImplementedError(
+                f"{len(srcs)} sources of type {name} cannot be projected"
+                f" (e.g., {getattr(srcs[0], 'source_id', srcs[0])})"
+            )
+        log.warning(f"{len(srcs)} {name} sources are projected from their rupture hypocentres")
+        groups.append((name, srcs, get_rate_ruptures))
+    return [g for g in groups if g[1]]
+
+
+def intersect_geom2grid(geometries, csep_grid, equal_area=True):
+    """Maps geometries to grid cells, with the share of each geometry in each cell.
+
+    Polygons are shared by area, lines by length (e.g., vertical faults) and points go
+    entirely to the cell containing them.
+
+    Args:
+        geometries (list): shapely Polygons, LineStrings or Points.
+        csep_grid (geopandas.GeoDataFrame): Grid cells.
+        equal_area (bool): Measure areas and lengths in a Lambert azimuthal equal-area
+            projection centred on each geometry, instead of in degrees.
+
+    Returns:
+        list: ``[indices, fractions]`` per geometry.
+    """
     out = []
-    for p in points:
-        x0, x1 = p.x - size / 2, p.x + size / 2
-        y0, y1 = p.y - size / 2, p.y + size / 2
-        ix = range(int(np.floor(x0 / dh + 1e-9)), int(np.ceil(x1 / dh - 1e-9)))
-        iy = range(int(np.floor(y0 / dh + 1e-9)), int(np.ceil(y1 / dh - 1e-9)))
-        idx, frac = [], []
-        for i in ix:
-            fx = max(0., min(x1, (i + 1) * dh) - max(x0, i * dh))
-            for j in iy:
-                fy = max(0., min(y1, (j + 1) * dh) - max(y0, j * dh))
-                n = key.get((i, j))
-                if n is not None and fx * fy > 0:
-                    idx.append(n)
-                    frac.append(fx * fy / size ** 2)
-        out.append([np.array(idx, dtype=int), np.array(frac)[:, None]])
+    cells = csep_grid.geometry.to_numpy()
+    pts = [i for i, g in enumerate(geometries) if isinstance(g, Point)]
+    if pts:
+        gdf = gpd.GeoDataFrame(geometry=[geometries[i] for i in pts])
+        joined = gpd.tools.sjoin(gdf, csep_grid, predicate="intersects", how="left")
+        # a point on a cell edge goes to the cell it bounds from the lower/left (as pyCSEP)
+        bnd = csep_grid.bounds.reindex(joined.index_right)
+        joined["x0"] = bnd.minx.to_numpy()
+        joined["y0"] = bnd.miny.to_numpy()
+        joined = joined.sort_values(["x0", "y0"], ascending=False, na_position="last")
+        joined = joined[~joined.index.duplicated(keep="first")].sort_index()
+        pt_map = dict(zip(pts, joined.index_right.to_numpy()))
+
+    for n, geom in enumerate(geometries):
+        if isinstance(geom, Point):
+            i = pt_map[n]
+            if np.isnan(i):
+                out.append([np.array([], dtype=int), np.array([])])
+            else:
+                out.append([np.array(int(i)), 1])
+        elif isinstance(geom, (Polygon, LineString)) or hasattr(geom, "geoms"):
+            idxs = np.sort(csep_grid.sindex.query(geom, predicate="intersects"))
+            parts = [geom, *shapely.intersection(cells[idxs], geom)]
+            if equal_area:
+                c = geom.centroid
+                tr = pyproj.Transformer.from_crs(
+                    "EPSG:4326",
+                    f"+proj=laea +lat_0={c.y} +lon_0={c.x} +units=km",
+                    always_xy=True,
+                )
+                xy = lambda a: np.column_stack(tr.transform(a[:, 0], a[:, 1]))  # noqa: E731
+                parts = [shapely.transform(shapely.segmentize(g, 0.01), xy) for g in parts]
+            meas = np.array([g.area if geom.area > 0 else g.length for g in parts])
+            out.append([idxs, meas[1:, None] / meas[0]])
+        else:
+            raise TypeError(f"Invalid geometry type {type(geom)}")
     return out
 
 
-# def project_mfd(rates, magnitudes):
-#
-#     mags = np.array([i[0] for i in rates]).round(2)
-#     rate = np.array([i[1] for i in rates])
-#
-#     idxs = np.digitize(mags, magnitudes - 0.00001)
-#     grid_rates = np.zeros(len(magnitudes))
-#     for i, r in zip(idxs, rate):
-#         if i > 0:
-#             grid_rates[i-1] += r
-#
-#     return grid_rates
-# import numpy as np
+def points2cells(xy, size, origins, dh):
+    """Maps points to grid cells, as flat arrays.
 
-def project_mfd(rates, magnitudes, bin_width, method="center"):
-    """Rebin rates from source bin *centers* onto target bins given by *left edges*.
+    Each point goes to the cell containing it (``size=0``), or is spread over the cells
+    overlapped by a square of side ``size`` centred on it, by overlap area.
 
     Args:
-        rates (array-like of shape (N, 2)):
-            Sequence of (center, value) pairs. The value is the per-bin total.
-            Source centers are assumed to be uniformly spaced
-        magnitudes (array-like of shape (M,)):
-            Left edges of the *target* bins. Target bins are assumed uniformly spaced.
-        method (str):
-            - "center": assign each source bin's total to the single target bin that
-              contains its center .
-            - "overlap": distribute each source bin's total proportionally across all
-              target bins it overlaps, preserving totals.
+        xy (numpy.ndarray): Point coordinates, shape (N, 2).
+        size (float): Side of the square (degrees), or 0.
+        origins (numpy.ndarray): Lower-left corners of the grid cells, shape (M, 2).
+        dh (float): Grid spacing (degrees).
 
     Returns:
-        np.ndarray of shape (M,): totals per target bin.
-
-    Raises:
-        ValueError: if spacing is not uniform when method="overlap", or inputs are
-                    insufficient to infer widths.
+        tuple: Point index, cell index and fraction arrays.
     """
-    rates = np.asarray(rates, dtype=float)
-    if rates.ndim != 2 or rates.shape[1] != 2:
-        raise ValueError("rates must be an array of shape (N, 2) with (center, value).")
-    centers = rates[:, 0]
-    values  = rates[:, 1]
+    xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+    off = np.floor(origins.min(axis=0) / dh) - 2
+    key = lambda i, j: (i - off[0]).astype(np.int64) * 2**31 + (j - off[1]).astype(
+        np.int64
+    )  # noqa
+    ij = np.rint(origins / dh)
+    ref = key(ij[:, 0], ij[:, 1])
+    order = np.argsort(ref)
+    ref = ref[order]
 
+    if size:
+        x0, y0 = xy[:, 0] - size / 2, xy[:, 1] - size / 2
+        x1, y1 = x0 + size, y0 + size
+        n = int(np.ceil(size / dh)) + 1
+        i0, j0 = np.floor(x0 / dh + 1e-9), np.floor(y0 / dh + 1e-9)
+        pid, ci, cj, frac = [], [], [], []
+        for a in range(n):
+            i = i0 + a
+            fx = np.clip(np.minimum(x1, (i + 1) * dh) - np.maximum(x0, i * dh), 0, None)
+            for b in range(n):
+                j = j0 + b
+                fy = np.clip(np.minimum(y1, (j + 1) * dh) - np.maximum(y0, j * dh), 0, None)
+                pid.append(np.arange(len(xy)))
+                ci.append(i)
+                cj.append(j)
+                frac.append(fx * fy / size**2)
+        pid, ci, cj, frac = map(np.concatenate, (pid, ci, cj, frac))
+    else:
+        pid = np.arange(len(xy))
+        ci = np.floor((xy[:, 0] - origins[:, 0].min()) / dh + 1e-6) + np.rint(
+            origins[:, 0].min() / dh
+        )
+        cj = np.floor((xy[:, 1] - origins[:, 1].min()) / dh + 1e-6) + np.rint(
+            origins[:, 1].min() / dh
+        )
+        frac = np.ones(len(xy))
+    k = key(ci, cj)
+    pos = np.clip(np.searchsorted(ref, k), 0, len(ref) - 1)
+    ok = (ref[pos] == k) & (frac > 0)
+    return pid[ok], order[pos[ok]], frac[ok]
+
+
+def points2grid(points, size, origins, dh):
+    """Spreads point sources over grid cells (see ``points2cells``), per point.
+
+    Args:
+        points (list): shapely Points.
+        size (float): Side of the native source cell (degrees).
+        origins (numpy.ndarray): Lower-left corners of the grid cells, shape (N, 2).
+        dh (float): Grid spacing (degrees).
+
+    Returns:
+        list: ``[indices, fractions]`` per point.
+    """
+    pid, cell, frac = points2cells([(p.x, p.y) for p in points], size, origins, dh)
+    split = np.searchsorted(pid, np.arange(len(points) + 1))
+    return [
+        [cell[split[n] : split[n + 1]], frac[split[n] : split[n + 1], None]]
+        for n in range(len(points))
+    ]
+
+
+def project_mfd(rates, magnitudes, bin_width=None, method="center", right_continuous=True):
+    """Rebins rates from source bin centers onto target bins given by their left edges.
+
+    Args:
+        rates (array-like): ``(center, rate)`` pairs, as from
+            ``get_annual_occurrence_rates``.
+        magnitudes (array-like): Uniformly spaced left edges of the target bins.
+        bin_width (float): Width of the source bins. If None, inferred from the centers.
+        method (str): ``"center"`` assigns each source bin to the target bin containing
+            its center, which is the magnitude OpenQuake gives to its ruptures.
+            ``"overlap"`` shares it among the target bins it overlaps, assuming a uniform
+            rate within the bin.
+        right_continuous (bool): If True, the rate above the last target bin is added to
+            it, as pyCSEP bins catalogs with an open last magnitude bin.
+
+    Returns:
+        numpy.ndarray: Rates per target bin.
+    """
+    rates = np.asarray(rates, dtype=float).reshape(-1, 2)
+    centers, values = rates[:, 0], rates[:, 1]
     mags = np.asarray(magnitudes, dtype=float)
     if mags.ndim != 1 or mags.size < 1:
         raise ValueError("magnitudes must be a 1-D array of left edges.")
-
-    # --- Target grid spacing (required for both methods) ---
-    if mags.size < 2:
-        if method == "overlap":
-            raise ValueError("Need at least two target left edges")
-        out = np.zeros(1, dtype=float)
-        out[0] = values.sum()
-        return out
-
-    dt_all = np.diff(mags)
-    dt = dt_all.mean()
-    if not np.allclose(dt_all, dt, atol=1e-12, rtol=1e-9):
-        raise ValueError("Target left edges must be uniformly spaced.")
-    tL = mags
-    tR = mags + dt
-    M = mags.size
-    if method.lower() == "center":
-
-        idxs = np.digitize(centers, tL, right=False) - 1
-
-        valid = (centers >= tL[0]) & (centers < tR[-1])
-
-        centers_valid = centers[valid]
-        values_valid = values[valid]
-        idxs_valid = idxs[valid]
-
-        out = np.zeros(M, dtype=float)
-        for i, v in zip(idxs_valid, values_valid):
-            if 0 <= i < M:
-                out[i] += v
-        return out
-
-
-    elif method.lower() == "overlap":
-
-        if centers.size < 2:
-            ds_all = np.array([bin_width])
-            # raise ValueError("Need at least two centers to infer source bin width.")
-        else:
-            ds_all = np.diff(centers)
-        ds = ds_all.mean()
-        if not np.allclose(ds_all, ds, atol=1e-12, rtol=1e-9):
-            raise ValueError("Source centers must be uniformly spaced ")
-
-        sL = centers - ds / 2.0
-        sR = centers + ds / 2.0
-
-        out = np.zeros(M, dtype=float)
-
-        for left_j, right_j, vj in zip(sL, sR, values):
-            wj = right_j - left_j
-            if wj <= 0 or vj == 0:
-                continue
-            i_start = np.searchsorted(tR, left_j, side="right")
-            i_end = np.searchsorted(tL, right_j, side="left") - 1
-            if i_start > i_end or i_end < 0 or i_start >= M:
-                continue
-            i_start = max(i_start, 0)
-            i_end = min(i_end, M - 1)
-            for i in range(i_start, i_end + 1):
-                oL = max(left_j, tL[i])
-                oR = min(right_j, tR[i])
-                overlap = oR - oL
-                if overlap > 0:
-                    out[i] += vj * (overlap / wj)
-
-        return out
-
+    if mags.size > 1:
+        dt = np.diff(mags)
+        if not np.allclose(dt, dt.mean(), atol=1e-9):
+            raise ValueError("Target left edges must be uniformly spaced.")
+        dt = dt.mean()
     else:
-        raise ValueError("method must be 'center' or 'overlap'.")
+        dt = np.inf
+    tl, tr = mags, mags + dt
+    tol = 1e-9
+    out = np.zeros(mags.size)
+
+    if method == "center":
+        idx = np.searchsorted(tl, centers + tol, side="right") - 1
+        ok = idx >= 0
+        if not right_continuous:
+            ok &= centers < tr[-1] - tol
+        np.add.at(out, np.minimum(idx[ok], mags.size - 1), values[ok])
+        return out
+
+    if method == "overlap":
+        if bin_width is None:
+            if centers.size < 2:
+                raise ValueError("bin_width is needed for a single-bin MFD.")
+            bw = np.diff(centers)
+            if not np.allclose(bw, bw.mean(), atol=1e-9):
+                raise ValueError("Source centers must be uniformly spaced.")
+            bin_width = bw.mean()
+        sl, sr = centers - bin_width / 2.0, centers + bin_width / 2.0
+        for lo, hi, v in zip(sl, sr, values):
+            ovl = np.clip(np.minimum(hi, tr) - np.maximum(lo, tl), 0, None)
+            out += v * ovl / bin_width
+            if right_continuous and hi > tr[-1] + tol:
+                out[-1] += v * (hi - max(lo, tr[-1])) / bin_width
+        return out
+
+    raise ValueError("method must be 'center' or 'overlap'.")
 
 
-def return_rates(sources, region=None, min_mag=4.7, max_mag=8.1, dm=0.2,
-                 max_depth=200, dh=0.1, buffer=0, return_diag=False,
-                 point_cell=0):
-    diagnostics = {"groups": []}
+def return_rates(
+    sources,
+    region=None,
+    min_mag=4.7,
+    max_mag=8.1,
+    dm=0.2,
+    max_depth=200,
+    dh=0.1,
+    buffer=0,
+    return_diag=False,
+    point_cell=0,
+):
+    """Projects the rates of OpenQuake sources onto a pyCSEP gridded forecast.
 
-    # ... inside each source-group block, after you have
-    # rebinned_total_rate for that group, do something like:
+    Args:
+        sources (list): OpenQuake sources.
+        region (CartesianGrid2D): Forecast region. If None, built from the sources.
+        min_mag (float): Left edge of the first magnitude bin.
+        max_mag (float): Left edge of the last magnitude bin (open to the right).
+        dm (float): Magnitude bin width.
+        max_depth (float): Depth cut-off (km).
+        dh (float): Cell size, used when the region is built from the sources.
+        buffer (float, str): Buffer (degrees) around simple faults, or shapefile with
+            fault buffer polygons.
+        return_diag (bool): Also return the total rate per source type.
+        point_cell (float): If given, point sources are spread over a square cell of this
+            side (degrees) centred on each point.
 
-    # return clean magnitude bin array, defined by their left borders.
-    csep_magnitudes = sm_lib.cleaner_range(min_mag, max_mag, dm).round(1)
+    Returns:
+        GriddedForecast, or ``(GriddedForecast, dict)`` if ``return_diag``.
+    """
+    mags = sm_lib.cleaner_range(min_mag, max_mag, dm).round(6)
 
-    # Get source by type
-    point_srcs = [src for src in sources if isinstance(src, PointSource)]
-    mpoint_srcs = [src for src in sources if isinstance(src, MultiPointSource)]
-    area_srcs = [src for src in sources if isinstance(src, AreaSource)]
-    sf_srcs = [src for src in sources if isinstance(src, SimpleFaultSource)]
-    cf_srcs = [src for src in sources if isinstance(src, ComplexFaultSource)]
-
-    # Get faults' buffer from shapefile
+    groups = group_sources(sources)
     if isinstance(buffer, str):
-        sf_srcs = sm_lib.parse_fault_source_buffer(sf_srcs, buffer_shp=buffer)
-
-    # Load region
-    if region:
-        csep_grid = [shapely.geometry.Polygon(
-            [i.points[0], i.points[3], i.points[2], i.points[1]])
-            for i in region.polygons]
-    # Make region if not given
-    else:
-        _, region = region_lib.make_region(sources, fill=False, dh=dh,
-                                           fault_buffer=buffer)
-        csep_grid = [shapely.geometry.Polygon(
-            [i.points[0], i.points[3], i.points[2], i.points[1]])
-            for i in region.polygons]
-    print("\n[return_rates] region built")
-    print("  n_cells:", len(csep_grid))
-    print("  csep_mags:", csep_magnitudes)
-
-    # Initialize forecast data
-    csep_gdf = gpd.GeoDataFrame({'geometry': csep_grid})
-    forecast_data = np.zeros((len(csep_grid), len(csep_magnitudes)))
-
-    # Pair source type with functions
-    src2func_map = ((sf_srcs, get_rate_simple_fault),
-                    (cf_srcs, get_rate_complex_fault),
-                    (area_srcs, get_rate_area_source),
-                    (point_srcs, get_rate_point_source),
-                    (mpoint_srcs, get_rate_mpoint_source))
-
-    log.info(f'Processing {len(sources)} sources')
-    for src_grp, func in src2func_map:
-        # Get rates and polygons per src type
-        polygons, rates, bin_widths = func(src_grp, max_depth=max_depth, buffer=buffer)
-        if not src_grp:
-            continue
-
-        print("\n[return_rates] source group:", src_grp[0].__class__.__name__)
-        print("  n_sources:", len(src_grp))
-        print("  n_polygons:", len(polygons))
-        print("  example_bin_width:", bin_widths[0] if bin_widths else None)
-
-        # quick sanity of total original rates in this group
-        total_src_rate = sum(
-            sum(v for (_, v) in r) for r in rates
+        sm_lib.parse_fault_source_buffer(
+            [s for s in sources if isinstance(s, SimpleFaultSource)], buffer_shp=buffer
         )
-        print("  total_src_rate (sum of all MFDs in group):", total_src_rate)
-        if len(src_grp) > 0:
-            log.info(f'Intersecting {len(polygons)}'
-                     f' {src_grp[0].__class__.__name__} with CSEP grid')
-        if point_cell and func in (get_rate_point_source, get_rate_mpoint_source):
-            poly2csep = points2grid(polygons, point_cell, region.origins(), dh)
+
+    if region is None:
+        _, region = region_lib.make_region(
+            sources,
+            dh=dh,
+            fault_buffer=buffer,
+            max_depth=max_depth,
+            point_cell=point_cell,
+        )
+    origins = region.origins()
+    csep_grid = gpd.GeoDataFrame(geometry=shapely.box(*origins.T, *(origins + region.dh).T))
+    data = np.zeros((len(origins), len(mags)))
+    diag = {}
+
+    log.info(f"Processing {len(sources)} sources")
+    for name, grp, func in groups:
+        geoms, rates, _ = func(grp, max_depth=max_depth, buffer=buffer)
+        if not geoms:
+            continue
+        log.info(f"Intersecting {len(geoms)} {name} with CSEP grid")
+        if all(isinstance(g, Point) for g in geoms):
+            size = point_cell if func in (get_rate_point_source, get_rate_mpoint_source) else 0
+            gid, cell, frac = points2cells(
+                [(g.x, g.y) for g in geoms], size, origins, region.dh
+            )
         else:
-            poly2csep = intersect_geom2grid(polygons, csep_gdf)
+            maps = intersect_geom2grid(geoms, csep_grid)
+            gid = np.concatenate([np.full(np.size(i), n) for n, (i, _) in enumerate(maps)])
+            cell = np.concatenate([np.ravel(i) for i, _ in maps]).astype(int)
+            frac = np.concatenate([np.ravel(f) * np.ones(np.size(i)) for i, f in maps])
 
+        # MFD of each geometry on the CSEP bins, by bin centre (last bin open)
+        n = np.array([len(r) for r in rates])
+        mr = np.concatenate([np.asarray(r, dtype=float).reshape(-1, 2) for r in rates])
+        b = np.searchsorted(mags, mr[:, 0] + 1e-9, side="right") - 1
+        ok = b >= 0
+        mfd = np.zeros((len(geoms), len(mags)))
+        np.add.at(mfd, (np.repeat(np.arange(len(geoms)), n)[ok], b[ok]), mr[ok, 1])
 
-        # Allocate rates to grid cells
-        for i, ((indices, frac), rate, bin_width) in enumerate(
-                zip(poly2csep, rates, bin_widths)
-        ):
-            try:
-                if indices.size > 0:
-                    centers = np.array([m for (m, _) in rate])
-                    vals = np.array([v for (_, v) in rate])
+        alloc = scipy.sparse.csr_matrix((frac, (cell, gid)), shape=(len(origins), len(geoms)))
+        data += alloc @ mfd
+        diag[name] = float(np.sum(frac * mfd.sum(axis=1)[gid]))
+        log.debug(f"{name} rate in forecast: {diag[name]:.6g}")
 
-                    print(f"\n  [src #{i}]")
-                    print("    indices:", indices)
-                     # ("    frac:", frac)
-
-                    try:
-                        print("    frac_sum:", frac.sum())
-                    except Exception as e:
-                        print("    frac_sum couldnt be calculated, because its an int (we go point by point")
-                    print("    src_centers(min,max):", centers.min(), centers.max())
-                    print("    src_total_rate:", vals.sum())
-                    print("    bin_width:", bin_width)
-
-                    try:
-                        rate_mags = project_mfd(rate, csep_magnitudes, bin_width, method="overlap")
-                    except ValueError:
-                        rate_mags = project_mfd(rate, csep_magnitudes, bin_width, method="center")
-                    print("    rebinned_total_rate:", rate_mags.sum())
-                    diagnostics["groups"].append({
-                        "type": "MultiPointSource",  # or whatever group type
-                        "rebinned_total_rate": rate_mags.sum(),
-                    })
-                    contrib = (frac * rate_mags).squeeze()
-                    print("    contrib.shape:", contrib.shape)
-                    print("    contrib_total:", contrib.sum())
-
-                    forecast_data[indices] += contrib
-            except ValueError:
-                print("  ValueError in src #", i, "indices:", indices)
-                raise
-    a = GriddedForecast(data=forecast_data, region=region,
-                        magnitudes=csep_magnitudes)
-    print("\n[return_rates] final checks")
-    print("  forecast_data.shape:", forecast_data.shape)
-
-    print("  forecast_total_rate:", forecast_data.sum())
-
+    forecast = GriddedForecast(data=data, region=region, magnitudes=mags)
+    log.info(f"Forecast total rate: {data.sum():.6g}")
     if return_diag:
-        return a, diagnostics
-    else:
-        return a
+        return forecast, diag
+    return forecast
 
 
 def read_forecast(filename):
@@ -497,81 +553,67 @@ def read_forecast(filename):
     def is_mag(num):
         try:
             m = float(num)
-            if -1 < m < 12.:
+            if -1 < m < 12.0:
                 return True
             else:
                 return False
         except ValueError:
             return False
 
-    with open(filename, 'r') as file_:
+    with open(filename, "r") as file_:
         line = file_.readline()
         line = file_.readline()
-        if len(line.split(',')) > 3:
-            sep = ','
+        if len(line.split(",")) > 3:
+            sep = ","
         else:
-            sep = ' '
+            sep = " "
 
-    data = pandas.read_csv(filename, sep=sep,
-                           )
+    data = pandas.read_csv(
+        filename,
+        sep=sep,
+    )
     data.columns = [i.strip() for i in data.columns]
     magnitudes = np.array([float(i) for i in data.columns if is_mag(i)])
     rates = data[[i for i in data.columns if is_mag(i)]].to_numpy()
 
-    all_polys = data[
-        ['lon_min', 'lon_max', 'lat_min', 'lat_max']].to_numpy()
-    bboxes = [((i[0], i[2]), (i[0], i[3]), (i[1], i[3]), (i[1], i[2]))
-              for i in all_polys]
+    all_polys = data[["lon_min", "lon_max", "lat_min", "lat_max"]].to_numpy()
+    bboxes = [((i[0], i[2]), (i[0], i[3]), (i[1], i[3]), (i[1], i[2])) for i in all_polys]
     dh = float(all_polys[0, 3] - all_polys[0, 2])
 
     try:
-        poly_mask = data['mask']
+        poly_mask = data["mask"]
     except KeyError:
         poly_mask = np.ones(len(bboxes))
 
-    region = CartesianGrid2D(
-        [csep.models.Polygon(bbox) for bbox in bboxes], dh, mask=poly_mask)
+    region = CartesianGrid2D([csep.models.Polygon(bbox) for bbox in bboxes], dh, mask=poly_mask)
 
     return GriddedForecast(data=rates, region=region, magnitudes=magnitudes)
 
 
-def write_forecast(forecast, dest='forecast.csv',
-                   fmt="csep", depths=(0, 30), dh=0.1):
+def write_forecast(forecast, dest="forecast.csv", fmt="csep", depths=(0, 30), dh=None):
 
-    log.info(f'Writing forecast to {dest}')
+    log.info(f"Writing forecast to {dest}")
 
     data = forecast.data
     magnitudes = forecast.magnitudes
     points = forecast.region.origins()
+    dh = dh or forecast.region.dh
 
-    cells = np.vstack((points[:, 0], points[:, 0] + dh, points[:, 1],
-                       points[:, 1] + dh)).T
-    depths = np.vstack((depths[0]*np.ones(points.shape[0]),
-                        depths[1]*np.ones(points.shape[0]))).T
+    cells = np.vstack((points[:, 0], points[:, 0] + dh, points[:, 1], points[:, 1] + dh)).T
+    depths = np.vstack(
+        (depths[0] * np.ones(points.shape[0]), depths[1] * np.ones(points.shape[0]))
+    ).T
 
     if fmt == "csep":
-        header = (
-                'lon_min, lon_max, lat_min, lat_max, depth_min, depth_max, ' +
-                ','.join([str(i) for i in magnitudes]))
-        np.savetxt(dest, np.hstack((cells, depths, data)),
-                   fmt=6*['%.1f'] + len(magnitudes)*['%.16e'],
-                   header=header, comments='', delimiter=',')
-    log.info(' > Total events: %.4f' % np.sum(data))
-
-
-# def write_raster(forecast, dest='forecast.tiff', log=True,
-#                  mbin=False, depths=(0, 30), dh=0.1):
-#     data = np.log(forecast.data) if log else forecast.data
-#     magnitudes = forecast.magnitudes
-#     points = forecast.region.origins()
-#
-#     cells = np.vstack((points[:, 0], points[:, 0] + dh, points[:, 1],
-#                        points[:, 1] + dh)).T
-#     depths = np.vstack((depths[0]*np.ones(points.shape[0]),
-#                         depths[1]*np.ones(points.shape[0]))).T
-
-
-if __name__ == '__main__':
-
-    pass
-
+        header = "lon_min, lon_max, lat_min, lat_max, depth_min, depth_max, " + ",".join(
+            [f"{i:g}" for i in magnitudes]
+        )
+        np.savetxt(
+            dest,
+            np.hstack((cells, depths, data)),
+            fmt=6 * ["%.6g"] + len(magnitudes) * ["%.16e"],
+            header=header,
+            comments="",
+            delimiter=",",
+        )
+    log.info(" > Total events: %.4f" % np.sum(data))

@@ -17,41 +17,49 @@ import logging
 from multiprocessing import Pool
 from hazard2csep.sm_lib import cleaner_range, parse_fault_source_buffer
 
+log = logging.getLogger("hazard2csepLogger")
 
-log = logging.getLogger('hazard2csepLogger')
 
+def fill_holes(
+    coords,
+    # final_region=None,
+    dh=0.1,
+):
 
-def fill_holes(coords,
-               # final_region=None,
-               dh=0.1):
-
-    log.info(f'Filling holes in the region')
+    log.info(f"Filling holes in the region")
     bounds = np.array([180, 90, -180, -90])
 
-    bounds = np.array([
-        *np.min([bounds[:2], coords.min(axis=0)], axis=0),
-        *np.max([bounds[2:], coords.max(axis=0)], axis=0)])
-    x = cleaner_range(np.round(bounds[0], 1) - dh,
-                      np.round(bounds[2], 1) + dh, h=dh)
-    y = cleaner_range(np.round(bounds[1], 1) - dh,
-                      np.round(bounds[3], 1) + dh, h=dh)
+    bounds = np.array(
+        [
+            *np.min([bounds[:2], coords.min(axis=0)], axis=0),
+            *np.max([bounds[2:], coords.max(axis=0)], axis=0),
+        ]
+    )
+    x = cleaner_range(np.round(bounds[0], 1) - dh, np.round(bounds[2], 1) + dh, h=dh)
+    y = cleaner_range(np.round(bounds[1], 1) - dh, np.round(bounds[3], 1) + dh, h=dh)
 
     initial_grid = np.vstack([i.ravel() for i in np.meshgrid(x, y)]).T
-    initial_cells = [shapely.geometry.Polygon(
-        [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh),
-         (i[0], i[1] + dh)]) for i in initial_grid]
+    initial_cells = [
+        shapely.geometry.Polygon(
+            [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh), (i[0], i[1] + dh)]
+        )
+        for i in initial_grid
+    ]
     initial_region = gpd.GeoSeries(initial_cells)
 
     # if final_region is None:
-    final_cells = [shapely.geometry.Polygon(
-        [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh),
-         (i[0], i[1] + dh)]) for i in coords]
+    final_cells = [
+        shapely.geometry.Polygon(
+            [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh), (i[0], i[1] + dh)]
+        )
+        for i in coords
+    ]
     final_region = gpd.GeoSeries(final_cells)
 
     tag_from_holes = np.zeros(len(initial_cells))
 
     # Buffing the region by 1/10 of the cell size
-    buff_geodf = gpd.GeoDataFrame(geometry=final_region).buffer(dh/10.)
+    buff_geodf = gpd.GeoDataFrame(geometry=final_region).buffer(dh / 10.0)
     # Dissolving the buffered region
     diss_geodf = gpd.GeoDataFrame(geometry=buff_geodf).dissolve()
 
@@ -75,136 +83,92 @@ def fill_holes(coords,
                     inner_polygons.append(poly)
 
     for poly in inner_polygons:
-        tag_from_holes = np.logical_or(tag_from_holes,
-                                       initial_region.intersects(poly))
+        tag_from_holes = np.logical_or(tag_from_holes, initial_region.intersects(poly))
 
     if tag_from_holes.any():
         hole_region = initial_region[tag_from_holes]
-        hole_coords = np.array([i.exterior.coords[0]
-                                for i in hole_region.geometry])
+        hole_coords = np.array([i.exterior.coords[0] for i in hole_region.geometry])
         coords = np.unique(np.vstack((coords, hole_coords)), axis=0)
-        coords = coords[np.argsort(coords[:, 1])]
+        coords = coords[np.lexsort((coords[:, 0], coords[:, 1]))]
 
     return coords
 
 
-def make_region(sources,
-                dh=0.1,
-                fault_buffer=0,
-                fill=False,
-                shapefile : str = False):
-    """
-    Creates a CSEP region from a Source Model. A Lat/Lon uniform grid is
-     created from the boundaries of the SM. Active cells are determined if
-     a source touches the cell.
-     The final region is conformed from the Union of all sub-models.
+def make_region(
+    sources,
+    dh=0.1,
+    fault_buffer=0,
+    fill=False,
+    shapefile: str = False,
+    max_depth=np.inf,
+    point_cell=0,
+):
+    """Creates a CSEP region with the cells that receive rate from a source model.
 
-    :param sources: list of sources
-    :param dh: cell size
-    :return:
+    The cells are found from the same geometries used to project the rates (see
+    ``forecast_lib.return_rates``), so sources below ``max_depth`` add no cells.
+
+    Args:
+        sources (list): OpenQuake sources.
+        dh (float): Cell size (degrees).
+        fault_buffer (float, str): Buffer (degrees) around simple faults, or shapefile with
+            fault buffer polygons.
+        fill (bool): Fill holes in the region.
+        shapefile (str): If given, writes the region cells to this shapefile.
+        max_depth (float): Depth cut-off (km).
+        point_cell (float): Side (degrees) of the cell point sources are spread over.
+
+    Returns:
+        tuple: Cell origins and the ``CartesianGrid2D``.
     """
-    log.info('Computing region')
-    # Get sources by type
-    point_srcs = [src for src in sources if isinstance(src, PointSource)]
-    mpoint_srcs = [src for src in sources if isinstance(src, MultiPointSource)]
-    area_srcs = [src for src in sources if isinstance(src, AreaSource)]
+    from hazard2csep import forecast_lib as fl
+
+    log.info("Computing region")
     sf_srcs = [src for src in sources if isinstance(src, SimpleFaultSource)]
-    cf_srcs = [src for src in sources if isinstance(src, ComplexFaultSource)]
-
     if isinstance(fault_buffer, str):
         sf_srcs = parse_fault_source_buffer(sf_srcs, buffer_shp=fault_buffer)
+    geoms = []
+    for _, srcs, func in fl.group_sources(sources):
+        geoms.extend(func(srcs, max_depth=max_depth, buffer=fault_buffer)[0])
+    points = np.array([(g.x, g.y) for g in geoms if isinstance(g, shapely.geometry.Point)])
+    if point_cell and points.size:
+        geoms = [g for g in geoms if not isinstance(g, shapely.geometry.Point)] + [
+            shapely.geometry.box(*(p - point_cell / 2), *(p + point_cell / 2)) for p in points
+        ]
+        points = np.zeros((0, 2))
+    polygons = [g for g in geoms if not isinstance(g, shapely.geometry.Point)]
+    if not geoms:
+        raise ValueError("No source geometries above max_depth to build a region from")
 
-    # Set initial bounds
-    bounds = np.array([180, 90, -180, -90])
-
-    # Get a point array from PointSources and MultiPointSources
-    pointsrc_coords = np.zeros((0, 2))
-    if point_srcs:
-        pointsrc_coords = np.array([(src.location.longitude,
-                                     src.location.latitude)
-                                    for src in point_srcs])
-    if mpoint_srcs:
-        pointsrc_coords = np.vstack((pointsrc_coords,
-                                    *[src.mesh.array.T for src in sources if
-                                      isinstance(src, MultiPointSource)]))
-
-    # Gets the bounds (min lon, min lat, max lon, max lat) from points
-    if pointsrc_coords.size > 0:
-        bounds = np.array([
-            *np.min([bounds[:2], pointsrc_coords.min(axis=0)], axis=0),
-            *np.max([bounds[2:], pointsrc_coords.max(axis=0)], axis=0)])
-
-    # Gets the bounds (min lon, min lat, max lon, max lat) from polygons
-    for src in [*area_srcs, *sf_srcs, *cf_srcs]:
-        bounds = np.array([
-            *np.min([bounds[:2], src.polygon.get_bbox()[:2]], axis=0),
-            *np.max([bounds[2:], src.polygon.get_bbox()[2:]], axis=0)])
-
-    log.info('Geographic bounds [lon_min, lat_min, lon_max, lat_max]:')
-    log.info(f'\t> {bounds}')
+    bounds = np.array(gpd.GeoSeries(geoms).total_bounds)
+    log.info("Geographic bounds [lon_min, lat_min, lon_max, lat_max]:")
+    log.info(f"\t> {bounds}")
 
     # Create CSEP Grid from the Source Model's bounds and grid size
-    x = cleaner_range(np.round(bounds[0], 1) - dh,
-                      np.round(bounds[2], 1) + dh, h=dh)
-    y = cleaner_range(np.round(bounds[1], 1) - dh,
-                      np.round(bounds[3], 1) + dh, h=dh)
+    x = cleaner_range(np.round(bounds[0], 1) - dh, np.round(bounds[2], 1) + dh, h=dh)
+    y = cleaner_range(np.round(bounds[1], 1) - dh, np.round(bounds[3], 1) + dh, h=dh)
     grid = np.vstack([i.ravel() for i in np.meshgrid(x, y)]).T
-    initial_cells = [shapely.geometry.Polygon(
-        [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh),
-         (i[0], i[1] + dh)]) for i in grid]
-    initial_region = gpd.GeoSeries(initial_cells)
+    initial_region = gpd.GeoSeries(shapely.box(*grid.T, *(grid + dh).T))
+    tag_cells = np.zeros(len(grid), dtype=bool)
 
-    # Initialize array of active CSEP cells
-    tag_cells = np.zeros(len(grid))
+    # Cells sharing area (or length, for vertical faults) with the source geometries
+    if polygons:
+        log.info(f"Intersecting region polygons with CSEP region")
+    if polygons:
+        polys = np.array(polygons, dtype=object)
+        gi, ci = initial_region.sindex.query(polys, predicate="intersects")
+        ok = ~shapely.touches(initial_region.to_numpy()[ci], polys[gi])
+        tag_cells[ci[ok]] = True
 
-    # Check which cells are touched by Polygon-type Sources
-    polygons = [shapely.geometry.Polygon(
-        [(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)])
-        for src in [*area_srcs, *cf_srcs]]
-
-    # Add polygons buffers if buffer shapefile is given.
-    if isinstance(fault_buffer, str):
-        polygons.extend([src.buffer_polygon for src in sf_srcs])
-    else:
-        polygons.extend([shapely.geometry.Polygon(
-            [(i, j) for i, j in zip(src.polygon.lons, src.polygon.lats)])
-            for src in sf_srcs])
-
-    if len(polygons) > 0:
-        log.info(f'Intersecting region polygons with CSEP region')
-
-    for poly in polygons:
-        if isinstance(fault_buffer, (int, float)):
-            tag_cells = np.logical_or(
-                tag_cells,
-                initial_region.intersects(poly.buffer(fault_buffer)))
-        else:
-            tag_cells = np.logical_or(tag_cells, initial_region.intersects(poly))
-
-    # Check which cells are touched by Point-type Sources
-    if pointsrc_coords.size > 0:
-        log.info(f'Intersecting region points with CSEP region')
-        df = pd.DataFrame(
-            {'lon': pointsrc_coords[:, 0], 'lat': pointsrc_coords[:, 1]})
-        df['coords'] = list(zip(df['lon'], df['lat']))
-        df['coords'] = df['coords'].apply(shapely.geometry.Point)
-        points = gpd.GeoDataFrame(df, geometry='coords')
-        cells = gpd.GeoDataFrame(geometry=initial_region)
-        points_in_reg = gpd.tools.sjoin(points, cells, predicate='within',
-                                        how='left')
-        idxs = np.unique(points_in_reg.index_right.to_numpy())
-
-        tag_from_points = np.zeros(len(grid))
-        tag_from_points[idxs] = 1
-        tag_cells = np.logical_or(tag_cells, tag_from_points)
+    # Cells containing point sources (left/lower edges inclusive, as pyCSEP)
+    if points.size > 0:
+        log.info(f"Intersecting region points with CSEP region")
+        ix = np.floor((points[:, 0] - x[0]) / dh + 1e-6).astype(int)
+        iy = np.floor((points[:, 1] - y[0]) / dh + 1e-6).astype(int)
+        tag_cells[iy * len(x) + ix] = True
 
     # Crops CSEP grid to those cells that were touched by sources
-    if tag_cells.any():
-        final_region = initial_region[tag_cells]
-    else:
-        final_region = initial_region
-
-    coords = np.array([i.exterior.coords[0] for i in final_region.geometry])
+    coords = grid[tag_cells] if tag_cells.any() else grid
 
     # Fill holes in the region
     if fill:
@@ -213,12 +177,15 @@ def make_region(sources,
     csep_region = CartesianGrid2D.from_origins(coords, dh=dh)
 
     if shapefile:
-        log.info(f'Writing region to {shapefile}')
-        final_polygons = [shapely.geometry.Polygon(
-            [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh),
-             (i[0], i[1] + dh)]) for i in coords]
+        log.info(f"Writing region to {shapefile}")
+        final_polygons = [
+            shapely.geometry.Polygon(
+                [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh), (i[0], i[1] + dh)]
+            )
+            for i in coords
+        ]
         final_shp = gpd.GeoDataFrame(geometry=final_polygons)
-        final_shp.to_file(shapefile, driver='ESRI Shapefile')
+        final_shp.to_file(shapefile, driver="ESRI Shapefile")
 
     return coords, csep_region
 
@@ -252,19 +219,21 @@ def intersect_region(region1, *args, **kwargs):
             reg = CartesianGrid2D.from_origins(origins, dh=dh)
         other_.append(reg)
 
-    reg1_poly = [shapely.geometry.Polygon(
-        [i.points[0], i.points[3], i.points[2], i.points[1], i.points[0]])
-                    for i in region1.polygons]
+    reg1_poly = [
+        shapely.geometry.Polygon(
+            [i.points[0], i.points[3], i.points[2], i.points[1], i.points[0]]
+        )
+        for i in region1.polygons
+    ]
     reg1_gdf = gpd.GeoSeries(reg1_poly)
     tag_cells = np.ones(len(reg1_poly))
     for i, reg2 in enumerate(other_):
 
         reg2_points = [shapely.geometry.Point(i) for i in reg2.midpoints()]
         points = gpd.GeoDataFrame(geometry=gpd.GeoSeries(reg2_points))
-        points_in_reg = gpd.tools.sjoin(points,
-                                        gpd.GeoDataFrame(geometry=reg1_gdf),
-                                        predicate='within',
-                                        how='left')
+        points_in_reg = gpd.tools.sjoin(
+            points, gpd.GeoDataFrame(geometry=reg1_gdf), predicate="within", how="left"
+        )
 
         idxs = np.unique(points_in_reg.index_right.to_numpy())
         idxs = idxs[~np.isnan(idxs)].astype(int)
@@ -279,14 +248,17 @@ def intersect_region(region1, *args, **kwargs):
     dh = np.nanmin([dh1, dh2])
     csep_region = CartesianGrid2D.from_origins(origins, dh=dh)
 
-    shapefile = kwargs.get('shapefile', None)
+    shapefile = kwargs.get("shapefile", None)
     if shapefile:
-        log.info(f'Writing region to {shapefile}')
-        final_polygons = [shapely.geometry.Polygon(
-            [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh),
-             (i[0], i[1] + dh)]) for i in origins]
+        log.info(f"Writing region to {shapefile}")
+        final_polygons = [
+            shapely.geometry.Polygon(
+                [(i[0], i[1]), (i[0] + dh, i[1]), (i[0] + dh, i[1] + dh), (i[0], i[1] + dh)]
+            )
+            for i in origins
+        ]
         final_shp = gpd.GeoDataFrame(geometry=final_polygons)
-        final_shp.to_file(shapefile, driver='ESRI Shapefile')
+        final_shp.to_file(shapefile, driver="ESRI Shapefile")
 
     return origins, csep_region
 
@@ -301,17 +273,16 @@ def plot_region(grid, fname):
     else:
         dh = np.diff(np.sort(np.unique(grid[:, 1]))).max()
 
-    extent = [grid[:, 0].min() - dh, grid[:, 0].max() + dh,
-              grid[:, 1].min() - dh, grid[:, 1].max() + dh]
-    ax = csep.utils.plots.plot_basemap(ax=ax,
-                                       extent=extent,
-                                       basemap='ESRI_terrain')
-    ax.plot(*grid.T, '.', color='red')
+    extent = [
+        grid[:, 0].min() - dh,
+        grid[:, 0].max() + dh,
+        grid[:, 1].min() - dh,
+        grid[:, 1].max() + dh,
+    ]
+    ax = csep.utils.plots.plot_basemap(ax=ax, extent=extent, basemap="ESRI_terrain")
+    ax.plot(*grid.T, ".", color="red")
     ax.gridlines(draw_labels=True)
     if fname:
         fig.savefig(fname)
     else:
         plt.show()
-
-
-
