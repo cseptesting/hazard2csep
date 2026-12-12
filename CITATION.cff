@@ -2,8 +2,9 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata below."
 title: "hazard2csep: From seismic hazard models to testable earthquake forecasts"
 type: software
-version: 0.1.1
-date-released: 2026-10-30
+version: 0.2.0
+date-released: 2026-12-12
+doi: 10.5281/zenodo.23812075
 license: BSD-3-Clause
 repository-code: "https://github.com/cseptesting/hazard2csep"
 abstract: >-
